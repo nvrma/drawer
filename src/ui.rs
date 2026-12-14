@@ -1,5 +1,7 @@
 //! Rendering. Oak cabinet, catalog-card panes, brass only on what you can act on.
 
+use std::cell::Cell;
+
 use chrono::{Local, NaiveDate, TimeZone};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -16,8 +18,11 @@ use crate::app::{
     PreviewBody, Tone, Transfer,
 };
 use crate::download;
+use crate::hosts::Host;
+use crate::input::Input;
 use crate::remote::{self, Forward, Kind};
-use crate::session::{Sort, State};
+use crate::session::{Session, Sort, State};
+use crate::tailscale::Status;
 use crate::theme::*;
 
 // ------------------------------------------------------------------ layout
@@ -70,10 +75,15 @@ fn st(fg: Color) -> Style {
 
 /// Metadata voice: faint italic.
 fn meta() -> Style {
-    st(FAINT).add_modifier(Modifier::ITALIC)
+    faint().add_modifier(Modifier::ITALIC)
 }
 
-fn width(s: &str) -> usize {
+/// Metadata on a selected row, where faint would sink into the fill.
+fn meta_on(sel: bool) -> Style {
+    if sel { st(GRAIN).add_modifier(Modifier::ITALIC) } else { meta() }
+}
+
+pub fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
@@ -166,8 +176,62 @@ fn stamp_text(d: NaiveDate) -> String {
     d.format("%d %b %Y").to_string().to_uppercase()
 }
 
+/// Draw a line. Anything past the edge of the window is dropped: a card that
+/// doesn't fit must never take the app (and every open session) down with it.
 fn put(buf: &mut Buffer, x: u16, y: u16, line: Line, max: u16) {
-    buf.set_line(x, y, &line, max);
+    if buf.area.contains((x, y).into()) {
+        buf.set_line(x, y, &line, max.min(buf.area.right() - x));
+    }
+}
+
+/// A ruled line across `area`'s width at row `y`.
+fn rule(buf: &mut Buffer, area: Rect, y: u16, color: Color) {
+    put(buf, area.x, y, Line::styled("─".repeat(area.width as usize), st(color)), area.width);
+}
+
+/// First visible row of a list: where it was, moved only as far as needed to
+/// keep rows `from..to` on screen.
+fn follow(scroll: &Cell<usize>, from: usize, to: usize, rows: usize, total: usize) -> usize {
+    let top = scroll.get().max(to.saturating_sub(rows)).min(from).min(total.saturating_sub(rows));
+    scroll.set(top);
+    top
+}
+
+/// How far down a long list you are: a heavy stretch of the border beside it.
+/// Nothing is drawn when everything fits.
+fn scroll_mark(buf: &mut Buffer, x: u16, y: u16, rows: usize, top: usize, total: usize) {
+    if total <= rows || rows == 0 {
+        return;
+    }
+    let len = (rows * rows).div_ceil(total).clamp(1, rows);
+    let at = (top * (rows - len)).div_ceil(total - rows).min(rows - len);
+    for i in at..at + len {
+        put(buf, x, y + i as u16, Line::styled("┃", st(GRAIN)), 1);
+    }
+}
+
+/// What's typed in a field, with its cursor, scrolled to fit `w` columns.
+/// `hint` shows while it's empty.
+fn input_line(input: &Input, w: usize, hint: &'static str) -> Line<'static> {
+    let caret = Span::styled("▏", st(BRASS));
+    if input.is_empty() {
+        return Line::from(vec![caret, Span::styled(hint, meta())]);
+    }
+    let (before, after) = input.split();
+    let (before, after) = (safe(before), safe(after));
+    let Some(at) = after.chars().next() else {
+        return Line::from(vec![Span::styled(clip_left(&before, w.saturating_sub(1)), st(IVORY)), caret]);
+    };
+    // Inside the text the cursor sits on a character, like the terminal's.
+    let rest = &after[at.len_utf8()..];
+    let at_w = at.width().unwrap_or(1);
+    let head = clip_left(&before, w.saturating_sub(at_w + width(rest).min(w / 3)));
+    let tail = clip(rest, w.saturating_sub(at_w + width(&head)));
+    Line::from(vec![
+        Span::styled(head, st(IVORY)),
+        Span::styled(at.to_string(), st(BRASS).add_modifier(Modifier::REVERSED)),
+        Span::styled(tail, st(IVORY)),
+    ])
 }
 
 fn fill(buf: &mut Buffer, area: Rect, bg: Color) {
@@ -240,6 +304,8 @@ pub fn hint_key(k: &str) -> Option<KeyEvent> {
         "pgup" => KeyCode::PageUp,
         "pgdn" => KeyCode::PageDown,
         "del" => KeyCode::Delete,
+        "←" => KeyCode::Left,
+        "→" => KeyCode::Right,
         s if s.chars().count() == 1 => KeyCode::Char(s.chars().next()?),
         _ => return None,
     };
@@ -247,6 +313,9 @@ pub fn hint_key(k: &str) -> Option<KeyEvent> {
         if matches!(code, KeyCode::Char(c) if c.is_ascii_uppercase()) { mods | KeyModifiers::SHIFT } else { mods };
     Some(KeyEvent::new(code, mods))
 }
+
+/// In an action row: this key can't do anything right now.
+const IDLE: Color = Color::Indexed(8);
 
 /// A popup's action row: `key label` pairs 5 columns apart, each clickable.
 fn actions(buf: &mut Buffer, app: &App, x: u16, y: u16, w: u16, items: &[(&str, &str, Color)]) {
@@ -256,8 +325,8 @@ fn actions(buf: &mut Buffer, app: &App, x: u16, y: u16, w: u16, items: &[(&str, 
             cx += 5;
         }
         // A faint key can't act right now: faint italic label, no brass.
-        let label = if *c == FAINT { meta() } else { st(GRAIN) };
-        let key = if *c == FAINT { st(FAINT) } else { st(*c).add_modifier(Modifier::BOLD) };
+        let label = if *c == IDLE { meta() } else { st(GRAIN) };
+        let key = if *c == IDLE { faint() } else { st(*c).add_modifier(Modifier::BOLD) };
         let line = Line::from(vec![Span::styled(k.to_string(), key), Span::styled(format!(" {l}"), label)]);
         let lw = line.width() as u16;
         if cx + lw > x + w {
@@ -268,6 +337,18 @@ fn actions(buf: &mut Buffer, app: &App, x: u16, y: u16, w: u16, items: &[(&str, 
             app.hit(Rect::new(cx, y, lw, 1), Hit::Key(ev));
         }
         cx += lw;
+    }
+}
+
+/// An action row centred in `area`, without the last items if they don't fit.
+fn centred_actions(buf: &mut Buffer, app: &App, area: Rect, y: u16, mut items: &[(&str, &str, Color)]) {
+    while let [rest @ .., _] = items {
+        let w: usize = items.iter().map(|(k, l, _)| width(k) + 1 + width(l) + 5).sum::<usize>() - 5;
+        if w <= area.width as usize {
+            let x = area.x + (area.width - w as u16) / 2;
+            return actions(buf, app, x, y, w as u16, items);
+        }
+        items = rest;
     }
 }
 
@@ -313,7 +394,24 @@ pub fn draw(f: &mut Frame, app: &App) {
         draw_popup(f, area, app, popup);
     }
     if let Some(ob) = &app.onboarding {
-        crate::onboarding::draw(f, ob, &app.hosts);
+        crate::onboarding::draw(f, app, ob);
+    }
+}
+
+/// What a drawer says under the machine's name.
+fn machine_detail(h: &Host, session: Option<&Session>) -> String {
+    match &h.device {
+        Some(d) if !d.online && !session.is_some_and(|s| s.is_live()) => d.offline_text(),
+        // The name already is the address, so say what the name doesn't.
+        Some(d) if h.is_tailnet() => match &h.user {
+            Some(u) => format!("{u} · {}", d.system()),
+            None => d.system().to_string(),
+        },
+        // The tailnet's suffix is the same on every machine; leave it out.
+        Some(d) if h.hostname.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&d.dns_name)) => {
+            Host { hostname: Some(d.name.clone()), ..h.clone() }.address()
+        }
+        _ => h.address(),
     }
 }
 
@@ -323,40 +421,44 @@ fn draw_machines(buf: &mut Buffer, area: Rect, app: &App) {
     let w = inner.width as usize;
 
     if !app.hosts_loaded {
-        put(buf, inner.x + 1, inner.y + 1, Line::styled("Reading ~/.ssh/config…", st(GRAIN)), inner.width - 1);
+        let file = download::tilde(&crate::hosts::main_config());
+        let text = format!("Reading {}…", clip_left(&file, w.saturating_sub(10)));
+        put(buf, inner.x + 1, inner.y + 1, Line::styled(text, st(GRAIN)), inner.width - 1);
         return;
     }
     if app.hosts.is_empty() {
-        let lines = vec![
+        let mut lines = vec![
             Line::styled("No machines yet", st(IVORY).add_modifier(Modifier::BOLD)),
             Line::raw(""),
-            Line::from(vec![
-                Span::styled("a", st(BRASS).add_modifier(Modifier::BOLD)),
-                Span::styled(" add a machine", st(GRAIN)),
-            ]),
+            hints(&[("a", "add a machine")]),
             Line::raw(""),
-            Line::styled("drawer lists the Host", st(GRAIN)),
-            Line::styled("entries in your ssh", st(GRAIN)),
-            Line::styled("config and saves new", st(GRAIN)),
-            Line::styled("ones there too.", st(GRAIN)),
+            Line::styled("drawer lists the Host entries in your ssh config and saves new ones there too.", st(GRAIN)),
         ];
+        if let Status::Off(why) = app.tailnet {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                format!("Tailscale is {why}. Connect it and your tailnet's machines show up here."),
+                st(GRAIN),
+            ));
+        }
         Paragraph::new(lines).wrap(Wrap { trim: false }).render(
             Rect::new(inner.x + 1, inner.y + 1, inner.width.saturating_sub(2), inner.height.saturating_sub(1)),
             buf,
         );
+        if focused {
+            app.hit(Rect::new(inner.x + 1, inner.y + 3, inner.width - 2, 1), Hit::Key(KeyCode::Char('a').into()));
+        }
         return;
     }
 
     // Search line.
     let mut top = inner.y;
     if app.searching || !app.filter.is_empty() {
-        let mut spans = vec![
-            Span::styled("/ ", st(BRASS).add_modifier(Modifier::BOLD)),
-            Span::styled(clip(&app.filter, w.saturating_sub(4)), st(IVORY)),
-        ];
+        let mut spans = vec![Span::styled("/ ", st(BRASS).add_modifier(Modifier::BOLD))];
         if app.searching {
-            spans.push(Span::styled("▏", st(BRASS)));
+            spans.extend(input_line(&app.filter, w.saturating_sub(4), "name or address").spans);
         } else {
+            spans.push(Span::styled(clip(app.filter.as_str(), w.saturating_sub(14)), st(IVORY)));
             spans.push(Span::styled("  esc clears", meta()));
         }
         put(buf, inner.x + 1, top, Line::from(spans), inner.width - 1);
@@ -367,68 +469,159 @@ fn draw_machines(buf: &mut Buffer, area: Rect, app: &App) {
         put(buf, inner.x + 1, top, Line::styled("No match", st(GRAIN)), inner.width - 1);
     }
 
-    // Two lines per drawer, one line of air between.
-    let list_h = (inner.bottom().saturating_sub(top)).saturating_sub(2) as usize;
-    let per = 3;
-    let fits = list_h.div_ceil(per).max(1);
-    let sel_pos = vis.iter().position(|&i| i == app.selected).unwrap_or(0);
-    let offset = sel_pos.saturating_sub(fits - 1);
-    for (row, &i) in vis.iter().skip(offset).take(fits).enumerate() {
+    // Drawers are two lines with a line of air between; the air goes when
+    // they don't all fit. Tailnet machines stand behind a divider.
+    enum Row {
+        Divider(Option<&'static str>),
+        Drawer(usize),
+    }
+    let off = match app.tailnet {
+        Status::Off(why) if app.filter.is_empty() => Some(why),
+        _ => None,
+    };
+    let arrange = |air: usize| {
+        let (mut rows, mut y, mut divided) = (Vec::new(), 0, false);
+        for &i in &vis {
+            if app.hosts[i].is_tailnet() && !divided {
+                divided = true;
+                rows.push((y, Row::Divider(off)));
+                y += 1;
+            }
+            rows.push((y, Row::Drawer(i)));
+            y += 2 + air;
+        }
+        if off.is_some() && !divided {
+            rows.push((y, Row::Divider(off)));
+            y += 1 + air;
+        }
+        (rows, y.saturating_sub(air))
+    };
+    let shown = inner.bottom().saturating_sub(top + 2) as usize;
+    let (mut rows, mut total) = arrange(1);
+    if total > shown {
+        (rows, total) = arrange(0);
+    }
+    let at = rows.iter().position(|(_, r)| matches!(r, Row::Drawer(i) if *i == app.selected)).unwrap_or(0);
+    // Reaching the first tailnet machine brings its divider into view too.
+    let from = match at.checked_sub(1).map(|i| &rows[i]) {
+        Some((y, Row::Divider(_))) => *y,
+        _ => rows.get(at).map_or(0, |(y, _)| *y),
+    };
+    let to = rows.get(at).map_or(0, |(y, _)| y + 2);
+    let scroll = follow(&app.machines_scroll, from, to, shown, total);
+    scroll_mark(buf, area.right() - 1, top, shown, scroll, total);
+
+    // Screen row for list row `y`, if it's in view.
+    let on_screen = |y: usize| (y >= scroll && y < scroll + shown).then(|| top + (y - scroll) as u16);
+    for (y, row) in rows {
+        let i = match row {
+            Row::Drawer(i) => i,
+            Row::Divider(off) => {
+                if let Some(sy) = on_screen(y) {
+                    rule(buf, inner, sy, RULE);
+                    let mut label = vec![Span::styled(" tailscale ", st(GRAIN))];
+                    if let Some(why) = off {
+                        label.push(Span::styled(format!("{why} "), meta()));
+                    }
+                    put(buf, inner.x + 1, sy, Line::from(label), inner.width - 1);
+                }
+                continue;
+            }
+        };
         let h = &app.hosts[i];
-        let y = top + (row * per) as u16;
         let hue = tab_for(&h.alias);
         let sel = i == app.selected;
-        if sel {
-            fill(buf, Rect::new(inner.x, y, inner.width, 2), ROW_SEL);
-        }
-        app.hit(Rect::new(inner.x, y, inner.width, 2.min(inner.bottom().saturating_sub(y))), Hit::Machine(i));
         let session = app.sessions.get(&h.alias);
-        let (glyph, gstyle) = match session.map(|s| &s.state) {
-            Some(State::Connected) => ("●", st(OK)),
-            Some(State::Connecting) => ("◌", st(IVORY)),
-            Some(State::Failed(_)) => ("✕", st(ERR)),
-            Some(State::Ended(_)) => ("○", st(FAINT)),
-            None => (" ", st(FAINT)),
-        };
-        let name_style = if sel && focused {
-            st(BRASS).add_modifier(Modifier::BOLD)
-        } else {
-            st(IVORY).add_modifier(Modifier::BOLD)
-        };
-        let name = clip(&h.alias, w.saturating_sub(5));
-        put(
-            buf,
-            inner.x,
-            y,
-            Line::from(vec![Span::styled("▌", st(hue)), Span::raw(" "), Span::styled(name, name_style)]),
-            inner.width,
-        );
-        put(buf, inner.right() - 2, y, Line::styled(glyph, gstyle), 1);
-
-        let detail = if app.attention.contains(&h.alias) {
-            let text = match session.map(|s| &s.state) {
-                Some(State::Ended(_)) => "connection dropped",
-                _ => "couldn't connect",
+        let alarm = app.attention.contains(&h.alias);
+        if let Some(sy) = on_screen(y) {
+            let line = Rect::new(inner.x, sy, inner.width, 1);
+            if sel {
+                fill(buf, line, ROW_SEL);
+            }
+            app.hit(line, Hit::Machine(i));
+            let (glyph, gstyle) = match session.map(|s| &s.state) {
+                Some(State::Connected) => ("●", st(OK)),
+                Some(State::Connecting) => ("◌", st(IVORY)),
+                Some(State::Failed(_)) => ("✕", st(ERR)),
+                Some(State::Ended(_)) => ("○", if sel { st(GRAIN) } else { faint() }),
+                None => (" ", faint()),
             };
-            Span::styled(text, st(ERR))
-        } else {
-            let style = if sel { st(GRAIN).add_modifier(Modifier::ITALIC) } else { meta() };
-            Span::styled(clip(&h.address(), w.saturating_sub(3)), style)
-        };
-        put(buf, inner.x, y + 1, Line::from(vec![Span::styled("▌", st(hue)), Span::raw(" "), detail]), inner.width);
+            // A machine that can't be reached is listed, but doesn't call.
+            let name_style = if h.offline() && !session.is_some_and(|s| s.is_live()) {
+                if sel { st(GRAIN) } else { faint() }
+            } else {
+                st(IVORY).add_modifier(Modifier::BOLD)
+            };
+            let name_style = if sel && focused { st(BRASS).add_modifier(Modifier::BOLD) } else { name_style };
+            put(
+                buf,
+                inner.x,
+                sy,
+                Line::from(vec![
+                    Span::styled("▌", st(hue)),
+                    Span::raw(" "),
+                    Span::styled(clip(&h.alias, w.saturating_sub(5)), name_style),
+                ]),
+                inner.width,
+            );
+            put(buf, inner.right() - 2, sy, Line::styled(glyph, gstyle), 1);
+        }
+        if let Some(sy) = on_screen(y + 1) {
+            let line = Rect::new(inner.x, sy, inner.width, 1);
+            if sel {
+                fill(buf, line, ROW_SEL);
+            }
+            app.hit(line, Hit::Machine(i));
+            // A failure stays until you look at the machine.
+            let (text, style) = match session.map(|s| &s.state) {
+                Some(State::Ended(_)) if alarm => ("connection dropped".into(), st(ERR)),
+                _ if alarm => ("couldn't connect".into(), st(ERR)),
+                _ => (machine_detail(h, session), meta_on(sel)),
+            };
+            let text = Span::styled(clip(&text, w.saturating_sub(3)), style);
+            put(buf, inner.x, sy, Line::from(vec![Span::styled("▌", st(hue)), Span::raw(" "), text]), inner.width);
+        }
     }
 
-    let live = app.live_sessions();
-    let n = app.hosts.len();
-    let mut summary = if vis.len() == n {
-        format!("{n} machine{}", if n == 1 { "" } else { "s" })
+    draw_machine_count(buf, inner, app, vis.len());
+}
+
+/// `5 machines · 1 open · 3 hidden .`, as much of it as fits.
+fn draw_machine_count(buf: &mut Buffer, inner: Rect, app: &App, listed: usize) {
+    let hidden = if app.filter.is_empty() { app.hidden_hosts() } else { 0 };
+    let long = if app.filter.is_empty() {
+        format!("{listed} machine{}", if listed == 1 { "" } else { "s" })
     } else {
-        format!("{} of {n}", vis.len())
+        format!("{listed} of {}", app.hosts.len())
     };
-    if live > 0 {
-        summary.push_str(&format!(" · {live} open"));
+    let live = app.live_sessions();
+    let open = if live > 0 { format!(" · {live} open") } else { String::new() };
+    let dot = app.filter.is_empty() && app.can_hide_hosts();
+    let tail = match hidden {
+        _ if !dot => String::new(),
+        0 => " · all shown ".into(),
+        n => format!(" · {n} hidden "),
+    };
+    let room = (inner.width as usize).saturating_sub(2 + usize::from(dot));
+    let text = [format!("{long}{open}{tail}"), format!("{long}{tail}"), format!("{listed}{tail}")]
+        .into_iter()
+        .find(|t| width(t) <= room)
+        .unwrap_or_default();
+    let (x, y) = (inner.x + 1, inner.bottom() - 1);
+    let w = width(&text) as u16;
+    put(buf, x, y, Line::styled(text, faint()), inner.width - 1);
+    if dot {
+        dot_hint(buf, app, x, w, y, app.focus == Focus::Machines);
     }
-    put(buf, inner.x + 1, inner.bottom() - 1, Line::styled(summary, st(FAINT)), inner.width - 1);
+}
+
+/// The `.` that shows or tucks away what's hidden. It's a live key only while its pane has focus.
+fn dot_hint(buf: &mut Buffer, app: &App, x: u16, w: u16, y: u16, focused: bool) {
+    let style = if focused { st(BRASS).add_modifier(Modifier::BOLD) } else { faint() };
+    put(buf, x + w, y, Line::styled(".", style), 1);
+    if focused {
+        app.hit(Rect::new(x, y, w + 1, 1), Hit::Key(KeyCode::Char('.').into()));
+    }
 }
 
 fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
@@ -445,9 +638,9 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
             let state = match session.map(|s| &s.state) {
                 Some(State::Connecting) => Some(("connecting", st(GRAIN))),
                 Some(State::Connected) => None,
-                Some(State::Ended(_)) => Some(("ended", st(FAINT))),
+                Some(State::Ended(_)) => Some(("ended", st(GRAIN))),
                 Some(State::Failed(_)) => Some(("couldn't connect", st(ERR))),
-                None => Some(("not connected", st(FAINT))),
+                None => Some(("not connected", st(GRAIN))),
             };
             if let Some((t, s)) = state {
                 title.push(Span::styled(format!("  {t}"), s));
@@ -464,7 +657,7 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
         let back = s.scrollback();
         if back > 0 {
             if !right.is_empty() {
-                right.push(Span::styled("  ·  ", st(FAINT)));
+                right.push(Span::styled("  ·  ", faint()));
             }
             right.push(Span::styled(format!("↑ {back} line{}", if back == 1 { "" } else { "s" }), st(GRAIN)));
         }
@@ -472,27 +665,22 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
     let inner = frame(f.buffer_mut(), area, focused, title, right);
 
     let Some(h) = host else {
-        let lines = vec![
-            Line::styled("No machine selected", st(IVORY).add_modifier(Modifier::BOLD)),
-            Line::styled("Add machines to ~/.ssh/config to begin.", st(GRAIN)),
-        ];
+        let mut lines = vec![Line::styled("No machine selected", st(IVORY).add_modifier(Modifier::BOLD))];
+        if app.hosts_loaded && app.hosts.is_empty() {
+            lines = vec![
+                Line::styled("Nothing to connect to yet", st(IVORY).add_modifier(Modifier::BOLD)),
+                Line::styled("Add a machine in the pane on the left.", st(GRAIN)),
+            ];
+        }
         let y = inner.y + inner.height / 2 - 1;
         f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), Rect::new(inner.x, y, inner.width, 2));
         return;
     };
 
     let Some(s) = session else {
-        let lines = vec![
-            Line::styled(h.alias.clone(), st(tab_for(&h.alias)).add_modifier(Modifier::BOLD)),
-            Line::styled(h.address(), st(GRAIN)),
-            Line::raw(""),
-            hints(&[("enter", "connect")]),
-        ];
-        let y = inner.y + (inner.height / 2).saturating_sub(2);
-        f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), Rect::new(inner.x, y, inner.width, 4));
+        draw_idle(f, inner, app, h);
         return;
     };
-
     if let Ok(parser) = s.parser.lock() {
         let screen = parser.screen();
         let mut cursor = Cursor::default();
@@ -523,12 +711,17 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
                 }
             }
         }
-        if focused && s.is_live() && screen.scrollback() == 0 && !screen.hide_cursor() {
+        let waiting = s.state == State::Connecting && screen.contents().trim().is_empty();
+        if focused && s.is_live() && !waiting && screen.scrollback() == 0 && !screen.hide_cursor() {
             let (row, col) = screen.cursor_position();
             if row < inner.height && col < inner.width {
                 f.set_cursor_position((inner.x + col, inner.y + row));
             }
         }
+    }
+
+    if s.state == State::Connecting && s.is_blank() {
+        draw_connecting(f, inner, app, h, s);
     }
 
     if !s.is_live() {
@@ -557,6 +750,61 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+/// The machine's name and address, centred: the head of an empty shell pane.
+fn who(h: &Host, w: usize) -> Vec<Line<'static>> {
+    vec![
+        Line::styled(h.alias.clone(), st(tab_for(&h.alias)).add_modifier(Modifier::BOLD)),
+        Line::styled(clip(&h.address(), w), st(IVORY)),
+    ]
+}
+
+/// A machine you haven't opened: what's known about it, and the way in.
+fn draw_idle(f: &mut Frame, inner: Rect, app: &App, h: &Host) {
+    let mut lines = who(h, inner.width as usize);
+    if let Some(d) = &h.device {
+        let mut facts = vec![d.system().to_string(), if d.online { "online".into() } else { d.offline_text() }];
+        if d.tailscale_ssh {
+            facts.push("Tailscale SSH".into());
+        }
+        lines.push(Line::styled(facts.join(" · "), meta()));
+    }
+    if let Some(file) = &h.source {
+        lines.push(Line::styled(clip_left(&download::tilde(file), inner.width as usize), meta()));
+    } else if !h.is_tailnet() {
+        lines.push(Line::styled("no longer in your ssh config", meta()));
+    }
+    let n = lines.len() as u16;
+    let y = inner.y + (inner.height / 2).saturating_sub(n / 2 + 1);
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), Rect::new(inner.x, y, inner.width, n));
+    let edit = if h.is_tailnet() { "save to ssh config" } else { "edit" };
+    let both = [("enter", "connect", BRASS), ("e", edit, BRASS)];
+    // The files pane has no e.
+    let items = if app.focus == Focus::Files || (h.source.is_none() && !h.is_tailnet()) { &both[..1] } else { &both };
+    centred_actions(f.buffer_mut(), app, inner, y + n + 1, items);
+}
+
+/// ssh is on its way but hasn't said anything: show that it's trying, for how
+/// long, and how to stop it.
+fn draw_connecting(f: &mut Frame, inner: Rect, app: &App, h: &Host, s: &Session) {
+    let secs = s.started.elapsed().as_secs();
+    let mut lines = who(h, inner.width as usize);
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("Connecting… {}:{:02}", secs / 60, secs % 60), st(GRAIN)));
+    let why = match &h.device {
+        Some(d) if !d.online => Some(format!("Tailscale says it's {}.", d.offline_text())),
+        _ if secs >= 8 => Some("No answer yet. Is it switched on?".into()),
+        _ => None,
+    };
+    lines.push(Line::styled(why.unwrap_or_default(), meta()));
+    let n = lines.len() as u16;
+    let y = inner.y + (inner.height / 2).saturating_sub(n / 2 + 1);
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), Rect::new(inner.x, y, inner.width, n));
+    // Only with focus here does ctrl+c reach ssh.
+    if app.focus == Focus::Shell {
+        centred_actions(f.buffer_mut(), app, inner, y + n + 1, &[("ctrl+c", "give up", BRASS)]);
+    }
+}
+
 fn draw_files(buf: &mut Buffer, area: Rect, app: &App) {
     let focused = app.focus == Focus::Files;
     let host = app.current_host();
@@ -572,7 +820,7 @@ fn draw_files(buf: &mut Buffer, area: Rect, app: &App) {
     };
 
     let Some(s) = session else {
-        note(buf, vec![Line::styled("Connect to a machine to see its files.", st(GRAIN))]);
+        note(buf, vec![Line::styled("Connect to see this machine's files.", st(GRAIN))]);
         return;
     };
     let files = &s.files;
@@ -614,9 +862,7 @@ fn draw_files(buf: &mut Buffer, area: Rect, app: &App) {
         ]),
         inner.width,
     );
-    for x in inner.left()..inner.right() {
-        buf[(x, inner.y + 1)].set_symbol("─").set_fg(RULE);
-    }
+    rule(buf, inner, inner.y + 1, RULE);
 
     let list = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(3));
     let visible = files.visible();
@@ -633,7 +879,8 @@ fn draw_files(buf: &mut Buffer, area: Rect, app: &App) {
     } else {
         let icons = icons();
         let rows = list.height as usize;
-        let offset = files.selected.saturating_sub(rows.saturating_sub(1));
+        let offset = follow(&files.scroll, files.selected, files.selected + 1, rows, visible.len());
+        scroll_mark(buf, area.right() - 1, list.y, rows, offset, visible.len());
         let alias = host.map(|h| h.alias.as_str()).unwrap_or("");
         // Date-due stamp column, reserved only when this folder holds a
         // downloaded file so other folders keep their full name width.
@@ -655,7 +902,7 @@ fn draw_files(buf: &mut Buffer, area: Rect, app: &App) {
                 Kind::LinkDir => (icons.link, st(IVORY).add_modifier(Modifier::BOLD | Modifier::ITALIC)),
                 Kind::LinkFile => (icons.link, st(IVORY).add_modifier(Modifier::ITALIC)),
                 Kind::File => (icons.file, st(IVORY)),
-                Kind::Other => (icons.file, st(FAINT)),
+                Kind::Other => (icons.file, faint()),
             };
             if sel && focused {
                 name_style = name_style.fg(BRASS);
@@ -674,8 +921,7 @@ fn draw_files(buf: &mut Buffer, area: Rect, app: &App) {
                 ),
                 _ => Span::raw(" ".repeat(mark_w)),
             };
-            let date_style = if sel { st(GRAIN).add_modifier(Modifier::ITALIC) } else { meta() };
-            let date = Span::styled(format!("{:>DATE_W$}", short_date(e.mtime)), date_style);
+            let date = Span::styled(format!("{:>DATE_W$}", short_date(e.mtime)), meta_on(sel));
             let line = Line::from(vec![
                 Span::raw(" "),
                 Span::styled(icon, st(GRAIN)),
@@ -693,35 +939,36 @@ fn draw_files(buf: &mut Buffer, area: Rect, app: &App) {
     }
 
     // Status row; while filtering it becomes the filter's input line.
-    let status = if files.filtering || !files.filter.is_empty() {
-        let mut spans = vec![
-            Span::styled("/ ", st(BRASS).add_modifier(Modifier::BOLD)),
-            Span::styled(clip_left(&files.filter, w.saturating_sub(16)), st(IVORY)),
-        ];
+    let (x, y) = (inner.x + 1, inner.bottom() - 1);
+    if files.filtering || !files.filter.is_empty() {
+        let mut spans = vec![Span::styled("/ ", st(BRASS).add_modifier(Modifier::BOLD))];
+        let room = w.saturating_sub(16);
         if files.filtering {
-            spans.push(Span::styled("▏", st(BRASS)));
+            spans.extend(input_line(&files.filter, room, "part of a name").spans);
+        } else {
+            spans.push(Span::styled(clip_left(files.filter.as_str(), room), st(IVORY)));
         }
-        spans.push(Span::styled(format!("  {} found", visible.len()), meta()));
-        spans
-    } else {
-        let hidden = files.hidden_count();
-        let mut spans = vec![Span::styled(
-            format!("{} item{}", visible.len(), if visible.len() == 1 { "" } else { "s" }),
-            st(FAINT),
-        )];
-        if hidden > 0 {
-            spans.push(Span::styled(format!(" · {hidden} hidden "), st(FAINT)));
-            spans.push(Span::styled(".", st(BRASS).add_modifier(Modifier::BOLD)));
+        if !files.filter.is_empty() {
+            spans.push(Span::styled(format!("  {} found", visible.len()), meta()));
         }
-        if files.sort != Sort::Name {
-            spans.push(Span::styled(format!(" · {} first", files.sort.label()), st(FAINT)));
-        }
-        if files.loading && !files.entries.is_empty() {
-            spans.push(Span::styled(" · reading…", st(FAINT)));
-        }
-        spans
-    };
-    put(buf, inner.x + 1, inner.bottom() - 1, Line::from(status), inner.width - 1);
+        return put(buf, x, y, Line::from(spans), inner.width - 1);
+    }
+    let (hidden, dot) = (files.hidden_count(), files.entries.iter().any(|e| e.name.starts_with('.')));
+    let mut text = format!("{} item{}", visible.len(), if visible.len() == 1 { "" } else { "s" });
+    if files.sort != Sort::Name {
+        text.push_str(&format!(" · {} first", files.sort.label()));
+    }
+    if files.loading && !files.entries.is_empty() {
+        text.push_str(" · reading…");
+    }
+    if dot {
+        text.push_str(&if hidden > 0 { format!(" · {hidden} hidden ") } else { " · all shown ".into() });
+    }
+    let tw = width(&text) as u16;
+    put(buf, x, y, Line::styled(text, faint()), inner.width - 1);
+    if dot && tw + 1 < inner.width {
+        dot_hint(buf, app, x, tw, y, focused);
+    }
 }
 
 fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
@@ -730,65 +977,82 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     let scrolled = session.is_some_and(|s| s.scrollback() > 0);
     let filtering = session.is_some_and(|s| s.files.filtering);
     let connected = session.is_some_and(|s| s.state == State::Connected);
-    let pairs: &[(&str, &str)] = match app.focus {
-        Focus::Machines if app.hosts.is_empty() => &[("a", "add"), ("r", "reload"), ("?", "help"), ("q", "quit")],
-        Focus::Machines if app.searching => &[("enter", "connect"), ("esc", "clear"), ("↑↓", "move")],
-        Focus::Machines if connected => &[
+    let browsing = session.is_some_and(|s| s.files.sftp.is_some());
+    // Tailnet machines are saved to the config rather than edited there.
+    let edit = if app.current_host().is_some_and(|h| h.is_tailnet()) { ("e", "save") } else { ("e", "edit") };
+    let (help, quit) = (("?", "help"), ("q", "quit"));
+    let pairs: Vec<(&str, &str)> = match app.focus {
+        Focus::Machines if app.hosts.is_empty() => vec![("a", "add"), ("r", "reload"), help, quit],
+        Focus::Machines if app.searching => vec![("enter", "connect"), ("esc", "clear"), ("↑↓", "move")],
+        Focus::Machines if connected => vec![
             ("enter", "shell"),
             ("f", "forward port"),
             ("K", "copy key"),
             ("x", "disconnect"),
-            ("a", "add"),
-            ("e", "edit"),
+            edit,
             ("/", "search"),
-            ("?", "help"),
-            ("q", "quit"),
+            help,
+            quit,
         ],
-        Focus::Machines => &[
-            ("enter", "connect"),
-            ("a", "add"),
-            ("e", "edit"),
-            ("D", "delete"),
-            ("/", "search"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
+        Focus::Machines if session.is_some() && !live => {
+            vec![("enter", "reconnect"), ("x", "close"), edit, ("/", "search"), help, quit]
+        }
+        Focus::Machines if edit.1 == "save" => {
+            vec![("enter", "connect"), edit, ("a", "add"), ("/", "search"), help, quit]
+        }
+        Focus::Machines => {
+            vec![("enter", "connect"), ("a", "add"), edit, ("D", "delete"), ("/", "search"), help, quit]
+        }
         Focus::Shell if scrolled => {
-            &[("esc", "back to live"), ("↑↓", "line"), ("pgup", "page up"), ("pgdn", "page down"), ("wheel", "scroll")]
+            vec![
+                ("esc", "back to live"),
+                ("↑↓", "line"),
+                ("pgup", "page up"),
+                ("pgdn", "page down"),
+                ("wheel", "scroll"),
+            ]
         }
-        Focus::Shell if live && app.zoom => {
-            &[("alt+z", "unzoom"), ("alt+pgup", "scroll back"), ("alt+1", "machines"), ("alt+q", "quit")]
+        Focus::Shell if live => {
+            let mut v = vec![("alt+1", "machines")];
+            if app.live_sessions() > 1 {
+                v.push(("alt+`", "next machine"));
+            }
+            if app.zoom {
+                v.insert(0, ("alt+z", "unzoom"));
+            } else {
+                v.extend([("alt+3", "files"), ("alt+z", "zoom")]);
+            }
+            v.extend([("alt+pgup", "scroll back"), ("alt+q", "quit")]);
+            v
         }
-        Focus::Shell if live => &[
-            ("alt+1", "machines"),
-            ("alt+3", "files"),
-            ("alt+z", "zoom"),
-            ("alt+pgup", "scroll back"),
-            ("alt+q", "quit"),
-        ],
-        Focus::Shell => &[("enter", "connect"), ("tab", "next pane"), ("?", "help"), ("q", "quit")],
-        Focus::Files if filtering => &[("enter", "keep filter"), ("esc", "clear"), ("↑↓", "move")],
-        Focus::Files => &[
+        Focus::Shell if session.is_some() => {
+            vec![("enter", "reconnect"), ("x", "close"), ("tab", "next pane"), help, quit]
+        }
+        Focus::Files if filtering => vec![("enter", "keep filter"), ("esc", "clear"), ("↑↓", "move")],
+        Focus::Files if browsing => vec![
             ("enter", "open"),
             ("h", "back"),
             ("d", "download"),
             ("u", "upload"),
             ("/", "filter"),
-            ("n", "new folder"),
+            (":", "go to"),
             ("s", "sort"),
-            ("?", "help"),
+            ("n", "new folder"),
+            help,
         ],
+        // Logging in, or the browser is still opening: nothing to press yet.
+        Focus::Files if live => vec![("tab", "next pane"), help, quit],
+        Focus::Shell | Focus::Files => vec![("enter", "connect"), ("tab", "next pane"), help, quit],
     };
     // `d` only gets brass when the selected entry can actually be downloaded.
-    let can_download = app
-        .current_session()
+    let can_download = session
         .and_then(|s| s.files.sftp.as_ref().and(s.files.current()))
         .is_some_and(|e| matches!(e.kind, Kind::File | Kind::LinkFile | Kind::Dir));
     let groups: Vec<Vec<Span>> = pairs
         .iter()
         .map(|(k, l)| {
             if *k == "d" && !can_download {
-                vec![Span::styled("d", st(FAINT)), Span::styled(format!(" {l}"), meta())]
+                vec![Span::styled("d", faint()), Span::styled(format!(" {l}"), meta())]
             } else {
                 key_hint(k, l)
             }
@@ -804,21 +1068,34 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         Some(Line::styled(format!("{} ", clip(&safe(&t.text), (area.width as usize).saturating_sub(2))), st(c)))
     } else if let Some(t) = app.transfers.first() {
         let more = if app.transfers.len() > 1 { format!(" +{}", app.transfers.len() - 1) } else { String::new() };
-        Some(Line::styled(format!("↓ {} {}%{more} ", clip(&t.name, 24), pct(t)), st(STAMP)))
+        let arrow = if t.upload { "↑" } else { "↓" };
+        let mut line = Line::styled(format!("{arrow} {} {}%{more} ", clip(&t.name, 24), pct(t)), st(STAMP));
+        // In the shell a t is just a t; there the readout can be clicked.
+        if app.focus != Focus::Shell && !app.searching && !filtering {
+            line.spans.insert(0, Span::styled("t ", st(BRASS).add_modifier(Modifier::BOLD)));
+        }
+        let w = (line.width() as u16).min(area.width);
+        app.hit(Rect::new(area.right() - w, area.y, w, 1), Hit::Transfers);
+        Some(line)
     } else {
         None
     };
     let right_w = right.as_ref().map(|l| l.width() + 3).unwrap_or(0);
 
     // Keep whole hints only, dropping from the end until the legend and the
-    // status fit side by side.
+    // status fit side by side. Help stays: it's the way to all the others.
     let gap = 3;
+    let help_at = pairs.iter().position(|(k, _)| *k == "?");
     let mut left = vec![Span::raw(" ")];
     let mut used = 1;
     for (i, g) in groups.into_iter().enumerate() {
         let w: usize = g.iter().map(|s| s.width()).sum();
         let gw = w + if i > 0 { gap } else { 0 };
-        if used + gw + right_w > area.width as usize {
+        let reserved = if help_at.is_some_and(|h| i < h) { gap + width("? help") } else { 0 };
+        if used + gw + reserved + right_w > area.width as usize {
+            if help_at.is_some_and(|h| i < h) {
+                continue;
+            }
             break;
         }
         if i > 0 {
@@ -1021,10 +1298,14 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &App, popup: &Popup) {
                 inner.x,
                 inner.bottom() - 1,
                 inner.width,
-                &[("c", "cancel", BRASS), ("esc", "hide", BRASS)],
+                if app.transfers.len() > 1 {
+                    &[("c", "cancel", BRASS), ("esc", "hide", BRASS), ("t", "next transfer", BRASS)]
+                } else {
+                    &[("c", "cancel", BRASS), ("esc", "hide", BRASS)]
+                },
             );
         }
-        Popup::Help(scroll) => draw_help(f, area, app, *scroll),
+        Popup::Help(scroll) => draw_help(f, area, app, scroll),
         Popup::Preview(p) => draw_preview(f, area, app, p),
         Popup::Name(p) => draw_name(f, area, app, p),
         Popup::Forwards(p) => draw_forwards(f, area, app, p),
@@ -1065,36 +1346,37 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &App, popup: &Popup) {
             actions(buf, app, inner.x, inner.bottom() - 1, inner.width, &[("y", "delete", ERR), ("n", "keep", BRASS)]);
         }
         Popup::HostForm(form) => {
-            let title = if form.editing.is_some() { "edit machine" } else { "add machine" };
+            let title = match (&form.editing, &form.tailnet) {
+                (Some(_), _) => "edit machine",
+                (None, Some(_)) => "save machine",
+                (None, None) => "add machine",
+            };
             let inner = card(f, app, area, 64, 19, title);
             let buf = f.buffer_mut();
             let label_w = 10u16;
+            // In a short window the fields close up and lose their lines.
+            let roomy = inner.height >= 15;
+            let pitch = if roomy { 2 } else { 1 };
             for (i, label) in FORM_LABELS.iter().enumerate() {
-                let y = inner.y + (i as u16) * 2;
+                let y = inner.y + (i as u16) * pitch;
                 let active = i == form.focus;
                 let lstyle = if active { st(BRASS).add_modifier(Modifier::BOLD) } else { st(GRAIN) };
                 put(buf, inner.x, y, Line::styled(*label, lstyle), label_w);
-                let fx = inner.x + label_w;
-                let fw = inner.width.saturating_sub(label_w);
+                let field = Rect::new(inner.x + label_w, y, inner.width.saturating_sub(label_w), 1);
                 let value = &form.fields[i];
-                let mut spans = if value.is_empty() && !active {
-                    vec![Span::styled(FORM_HINTS[i], meta())]
+                let line = if active {
+                    input_line(value, field.width as usize, FORM_HINTS[i])
+                } else if value.is_empty() {
+                    Line::styled(FORM_HINTS[i], meta())
                 } else {
-                    vec![Span::styled(clip_left(value, fw.saturating_sub(2) as usize), st(IVORY))]
+                    Line::styled(clip_left(value.as_str(), field.width as usize), st(IVORY))
                 };
-                if active {
-                    spans.push(Span::styled("▏", st(BRASS)));
-                    if value.is_empty() {
-                        spans.push(Span::styled(FORM_HINTS[i], meta()));
-                    }
-                }
-                put(buf, fx, y, Line::from(spans), fw);
-                // Underline: the field's ruled line.
-                for x in fx..fx + fw {
-                    buf[(x, y + 1)].set_symbol("─").set_fg(if active { BRASS } else { RULE });
+                put(buf, field.x, y, line, field.width);
+                if roomy {
+                    rule(buf, field, y + 1, if active { BRASS } else { RULE });
                 }
             }
-            let y = inner.y + 11;
+            let y = inner.y + if roomy { 11 } else { 5 };
             put(
                 buf,
                 inner.x,
@@ -1109,7 +1391,7 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &App, popup: &Popup) {
                 put(
                     buf,
                     inner.x,
-                    y + 2,
+                    y + pitch,
                     Line::styled(clip(&safe(e), inner.width as usize), st(ERR).add_modifier(Modifier::BOLD)),
                     inner.width,
                 );
@@ -1187,7 +1469,7 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &App, popup: &Popup) {
             );
         }
         Popup::Upload(p) => {
-            let inner = card(f, app, area, 68, 16, "upload");
+            let inner = card(f, app, area, 68, 17, "upload");
             let buf = f.buffer_mut();
             let w = inner.width as usize;
             put(
@@ -1205,30 +1487,17 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &App, popup: &Popup) {
                 inner.width,
             );
             put(buf, inner.x, inner.y + 2, Line::styled("File or folder on this computer", st(GRAIN)), inner.width);
-            put(
-                buf,
-                inner.x,
-                inner.y + 3,
-                Line::from(vec![
-                    Span::styled(clip_left(&p.input, w.saturating_sub(2)), st(IVORY)),
-                    Span::styled("▏", st(BRASS)),
-                ]),
-                inner.width,
-            );
-            for x in inner.left()..inner.right() {
-                buf[(x, inner.y + 4)].set_symbol("─").set_fg(BRASS);
-            }
-            for (i, s) in p.suggestions.iter().take(6).enumerate() {
-                put(buf, inner.x + 1, inner.y + 5 + i as u16, Line::styled(clip(s, w - 1), meta()), inner.width - 1);
-            }
+            put(buf, inner.x, inner.y + 3, input_line(&p.input, w, "~/Pictures/cat.jpg"), inner.width);
+            rule(buf, inner, inner.y + 4, BRASS);
+            let mut y = inner.y + 5;
             if let Some(e) = &p.error {
-                put(
-                    buf,
-                    inner.x,
-                    inner.bottom() - 3,
-                    Line::styled(e.clone(), st(ERR).add_modifier(Modifier::BOLD)),
-                    inner.width,
-                );
+                put(buf, inner.x, y, Line::styled(e.clone(), st(ERR).add_modifier(Modifier::BOLD)), inner.width);
+                y += 1;
+            }
+            // Completions fill what's left above the action row.
+            let room = (inner.bottom() - 1).saturating_sub(y) as usize;
+            for (i, s) in p.suggestions.iter().take(room.min(6)).enumerate() {
+                put(buf, inner.x + 1, y + i as u16, Line::styled(clip(&safe(s), w - 1), meta()), inner.width - 1);
             }
             actions(
                 buf,
@@ -1244,7 +1513,13 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &App, popup: &Popup) {
             let buf = f.buffer_mut();
             let text = if *n == 1 { "1 session is open.".to_string() } else { format!("{n} sessions are open.") };
             put(buf, inner.x, inner.y, Line::styled(text, st(IVORY).add_modifier(Modifier::BOLD)), inner.width);
-            put(buf, inner.x, inner.y + 1, Line::styled("Quitting closes them.", st(GRAIN)), inner.width);
+            let running = app.transfers.len();
+            let also = match running {
+                0 => "Quitting closes them.".to_string(),
+                1 => "Quitting closes them and stops 1 transfer.".into(),
+                n => format!("Quitting closes them and stops {n} transfers."),
+            };
+            put(buf, inner.x, inner.y + 1, Line::styled(also, st(GRAIN)), inner.width);
             actions(buf, app, inner.x, inner.bottom() - 1, inner.width, &[("y", "quit", BRASS), ("n", "stay", BRASS)]);
         }
         Popup::ConfirmClose(alias) => {
@@ -1265,7 +1540,14 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &App, popup: &Popup) {
                 buf,
                 inner.x,
                 inner.y + 1,
-                Line::styled("Anything running in the shell stops.", st(GRAIN)),
+                Line::styled(
+                    if app.transfers.iter().any(|t| &t.alias == alias) {
+                        "Its shell and its transfers stop."
+                    } else {
+                        "Anything running in the shell stops."
+                    },
+                    st(GRAIN),
+                ),
                 inner.width,
             );
             actions(
@@ -1289,6 +1571,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("alt+1 2 3", "focus machines, shell, files"),
             ("tab", "next pane (outside the shell)"),
             ("alt+z", "zoom the shell to full window"),
+            ("alt+`", "next machine with an open shell"),
+            ("t", "show a running transfer"),
             ("alt+q", "quit"),
             ("click", "focus a pane, pick a row"),
             ("double-click", "connect, open, preview"),
@@ -1300,9 +1584,12 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("j k  /", "move, search"),
             ("enter", "connect or switch"),
             ("a  e  D", "add, edit, delete machine"),
+            ("e", "on Tailscale: save to ssh config"),
+            (".", "show offline Tailscale machines"),
+            ("y", "copy its ssh command"),
             ("f", "forward a port through it"),
             ("K", "copy key: no more passwords"),
-            ("x  r", "close session, reload ssh config"),
+            ("x  r", "close session, reload the list"),
         ],
     ),
     (
@@ -1326,6 +1613,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("u", "upload from this computer"),
             ("p", "preview a text file"),
             ("/  s", "filter, sort by name, date, size"),
+            (":", "go to a path"),
             ("n  R  D", "new folder, rename, delete"),
             ("y  c", "copy path, cd the shell here"),
             (".  r", "show hidden, refresh"),
@@ -1350,7 +1638,7 @@ fn help_rows(sections: &[(&str, &[(&str, &str)])]) -> Vec<Line<'static>> {
     rows
 }
 
-fn draw_help(f: &mut Frame, area: Rect, app: &App, scroll: u16) {
+fn draw_help(f: &mut Frame, area: Rect, app: &App, scroll: &Cell<u16>) {
     // Two columns when there's room, else one scrolling column.
     let two = area.width >= 116;
     let columns: Vec<Vec<Line>> =
@@ -1361,7 +1649,9 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App, scroll: u16) {
     let inner = card(f, app, area, w, tallest + 6, "keys");
     let buf = f.buffer_mut();
     let body_h = inner.height.saturating_sub(2);
-    let scroll = scroll.min(tallest.saturating_sub(body_h));
+    scroll.set(scroll.get().min(tallest.saturating_sub(body_h)));
+    scroll_mark(buf, inner.right() + 2, inner.y, body_h as usize, scroll.get() as usize, tallest as usize);
+    let scroll = scroll.get();
     let col_w = if two { (inner.width - 4) / 2 } else { inner.width };
     for (c, rows) in columns.into_iter().enumerate() {
         let x = inner.x + c as u16 * (col_w + 4);
@@ -1383,6 +1673,23 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App, scroll: u16) {
 }
 
 // ------------------------------------------------------------ preview card
+
+/// `max` columns of `line` starting at column `skip`, marked with `…` where
+/// it goes on.
+fn window(line: &str, skip: usize, max: usize) -> String {
+    if skip == 0 {
+        return clip(line, max);
+    }
+    let mut w = 0;
+    let rest = line.find(|c: char| {
+        w += c.width().unwrap_or(0);
+        w > skip + 1
+    });
+    match rest {
+        Some(i) => format!("…{}", clip(&line[i..], max.saturating_sub(1))),
+        None => String::new(),
+    }
+}
 
 fn draw_preview(f: &mut Frame, area: Rect, app: &App, p: &Preview) {
     let w = area.width.saturating_sub(8).clamp(40, 132);
@@ -1407,12 +1714,11 @@ fn draw_preview(f: &mut Frame, area: Rect, app: &App, p: &Preview) {
         inner.width,
     );
     put(buf, inner.x, inner.y + 1, Line::styled(clip_left(&safe(&p.path), tw), meta()), inner.width);
-    for x in inner.left()..inner.right() {
-        buf[(x, inner.y + 2)].set_symbol("─").set_fg(RULE);
-    }
+    rule(buf, inner, inner.y + 2, RULE);
     let text = Rect::new(inner.x, inner.y + 3, inner.width, inner.height.saturating_sub(5));
     p.page.set(text.height as usize);
     let mut position = None;
+    let mut wide = false;
     match &p.body {
         PreviewBody::Loading => put(buf, text.x, text.y, Line::styled("Reading…", st(GRAIN)), text.width),
         PreviewBody::Failed(e) => {
@@ -1442,11 +1748,20 @@ fn draw_preview(f: &mut Frame, area: Rect, app: &App, p: &Preview) {
             let digits = lines.len().to_string().len().max(2);
             let gutter = digits as u16 + 2;
             let body_w = text.width.saturating_sub(gutter) as usize;
+            p.cols.set(body_w);
+            wide = p.widest > body_w;
             let first = p.scroll.min(lines.len().saturating_sub(1));
+            scroll_mark(buf, inner.right() + 2, text.y, text.height as usize, first, lines.len());
             for (i, line) in lines.iter().enumerate().skip(first).take(text.height as usize) {
                 let y = text.y + (i - first) as u16;
                 put(buf, text.x, y, Line::styled(format!("{:>digits$}", i + 1), meta()), gutter);
-                put(buf, text.x + gutter, y, Line::styled(clip(line, body_w), st(IVORY)), text.width - gutter);
+                put(
+                    buf,
+                    text.x + gutter,
+                    y,
+                    Line::styled(window(line, p.shift, body_w), st(IVORY)),
+                    text.width - gutter,
+                );
             }
             let last = (first + text.height as usize).min(lines.len());
             let mut pos = format!("{}–{} of {}", first + 1, last, lines.len());
@@ -1457,18 +1772,13 @@ fn draw_preview(f: &mut Frame, area: Rect, app: &App, p: &Preview) {
         }
     }
     let row = inner.bottom() - 1;
-    actions(
-        buf,
-        app,
-        inner.x,
-        row,
-        inner.width,
-        &[("d", "download", BRASS), ("y", "copy path", BRASS), ("esc", "close", BRASS)],
-    );
+    let items =
+        [("d", "download", BRASS), ("y", "copy path", BRASS), ("esc", "close", BRASS), ("←→", "long lines", BRASS)];
+    actions(buf, app, inner.x, row, inner.width, if wide { &items } else { &items[..3] });
     if let Some(pos) = position {
         let line = Line::styled(pos, meta());
         let lw = line.width() as u16;
-        if lw + 50 < inner.width {
+        if lw + if wide { 67 } else { 50 } < inner.width {
             put(buf, inner.right() - lw, row, line, lw);
         }
     }
@@ -1480,8 +1790,9 @@ fn draw_name(f: &mut Frame, area: Rect, app: &App, p: &NameInput) {
     let (title, verb) = match &p.op {
         NameOp::Mkdir => ("new folder", "create"),
         NameOp::Rename(_) => ("rename", "rename"),
+        NameOp::GoTo => ("go to", "go"),
     };
-    let inner = card(f, app, area, 60, 11, title);
+    let inner = card(f, app, area, 60, 12, title);
     let buf = f.buffer_mut();
     let w = inner.width as usize;
     let mut head = vec![Span::styled(p.alias.clone(), st(tab_for(&p.alias)).add_modifier(Modifier::BOLD))];
@@ -1496,21 +1807,20 @@ fn draw_name(f: &mut Frame, area: Rect, app: &App, p: &NameInput) {
             inner.width,
         );
     }
-    put(
-        buf,
-        inner.x,
-        inner.y + 3,
-        Line::from(vec![
-            Span::styled(clip_left(&p.input, w.saturating_sub(2)), st(IVORY)),
-            Span::styled("▏", st(BRASS)),
-        ]),
-        inner.width,
-    );
-    for x in inner.left()..inner.right() {
-        buf[(x, inner.y + 4)].set_symbol("─").set_fg(BRASS);
-    }
+    let hint = match &p.op {
+        NameOp::GoTo => "/etc/nginx, ~/docker or ..",
+        _ => "a name",
+    };
+    put(buf, inner.x, inner.y + 3, input_line(&p.input, w, hint), inner.width);
+    rule(buf, inner, inner.y + 4, BRASS);
     if let Some(e) = &p.error {
-        put(buf, inner.x, inner.y + 5, Line::styled(e.clone(), st(ERR).add_modifier(Modifier::BOLD)), inner.width);
+        put(
+            buf,
+            inner.x,
+            inner.y + 5,
+            Line::styled(clip(&safe(e), w), st(ERR).add_modifier(Modifier::BOLD)),
+            inner.width,
+        );
     }
     actions(buf, app, inner.x, inner.bottom() - 1, inner.width, &[("enter", verb, BRASS), ("esc", "cancel", BRASS)]);
 }
@@ -1520,7 +1830,7 @@ fn draw_name(f: &mut Frame, area: Rect, app: &App, p: &NameInput) {
 fn forward_line(fwd: &Forward, sel: bool, focused: bool) -> Line<'static> {
     let port_style =
         if sel && focused { st(BRASS).add_modifier(Modifier::BOLD) } else { st(IVORY).add_modifier(Modifier::BOLD) };
-    let quiet = if sel { st(GRAIN) } else { st(FAINT) };
+    let quiet = if sel { st(GRAIN) } else { faint() };
     Line::from(vec![
         Span::raw(" "),
         Span::styled(format!("localhost:{:<5}", fwd.port()), port_style),
@@ -1531,6 +1841,7 @@ fn forward_line(fwd: &Forward, sel: bool, focused: bool) -> Line<'static> {
 
 fn draw_forwards(f: &mut Frame, area: Rect, app: &App, p: &Forwards) {
     let list: Vec<Forward> = app.sessions.get(&p.alias).map(|s| s.forwards.clone()).unwrap_or_default();
+    let no_forwards = list.is_empty();
     let rows = list.len().max(1) as u16;
     let typing = p.input.is_some();
     let h = 8
@@ -1556,8 +1867,11 @@ fn draw_forwards(f: &mut Frame, area: Rect, app: &App, p: &Forwards) {
         ]),
         inner.width,
     );
+    // Short windows drop the list while a new forward is typed.
+    let cramped = typing && inner.height < 10 + rows;
     let top = inner.y + 2;
-    if list.is_empty() {
+    let list = if cramped { Vec::new() } else { list };
+    if list.is_empty() && !cramped {
         put(buf, inner.x + 1, top, Line::styled("No ports forwarded yet.", st(GRAIN)), inner.width);
     }
     for (i, fwd) in list.iter().enumerate() {
@@ -1568,27 +1882,15 @@ fn draw_forwards(f: &mut Frame, area: Rect, app: &App, p: &Forwards) {
         }
         put(buf, inner.x, y, forward_line(fwd, sel, !typing), inner.width);
     }
-    let y = top + rows + 1;
+    let y = if cramped { inner.y + 1 } else { top + rows + 1 };
     if let Some(input) = &p.input {
         put(buf, inner.x, y, Line::styled("New forward", st(BRASS).add_modifier(Modifier::BOLD)), inner.width);
-        put(
-            buf,
-            inner.x,
-            y + 1,
-            Line::from(vec![
-                Span::styled(clip_left(input, inner.width.saturating_sub(2) as usize), st(IVORY)),
-                Span::styled("▏", st(BRASS)),
-                Span::styled(if input.is_empty() { "a port, like 3000" } else { "" }, meta()),
-            ]),
-            inner.width,
-        );
-        for x in inner.left()..inner.right() {
-            buf[(x, y + 2)].set_symbol("─").set_fg(BRASS);
-        }
+        put(buf, inner.x, y + 1, input_line(input, inner.width as usize, "a port, like 3000"), inner.width);
+        rule(buf, inner, y + 2, BRASS);
         // Say in words what the typed spec will do, or why it won't.
-        let explain = match (&p.error, Forward::parse(input)) {
+        let explain = match (&p.error, Forward::parse(input.as_str())) {
             (Some(e), _) => Line::styled(clip(&safe(e), inner.width as usize), st(ERR).add_modifier(Modifier::BOLD)),
-            (None, _) if input.trim().is_empty() => Line::raw(""),
+            (None, _) if input.as_str().trim().is_empty() => Line::raw(""),
             (None, Ok(Forward::Socks { port })) => Line::from(vec![
                 Span::styled(format!("A SOCKS proxy on localhost:{port} that goes out through "), st(GRAIN)),
                 Span::styled(p.alias.clone(), st(hue)),
@@ -1610,7 +1912,7 @@ fn draw_forwards(f: &mut Frame, area: Rect, app: &App, p: &Forwards) {
             Line::styled("3000  ·  8080:3000  ·  8080:10.0.0.5:80  ·  socks 1080", meta()),
             inner.width,
         );
-        let back = if list.is_empty() { "cancel" } else { "back" };
+        let back = if no_forwards { "cancel" } else { "back" };
         actions(
             buf,
             app,
@@ -1639,8 +1941,8 @@ fn draw_forwards(f: &mut Frame, area: Rect, app: &App, p: &Forwards) {
             inner.width,
             &[
                 ("n", "new", BRASS),
-                ("o", "open in browser", if can_open { BRASS } else { FAINT }),
-                ("x", "stop", if can_stop { BRASS } else { FAINT }),
+                ("o", "open in browser", if can_open { BRASS } else { IDLE }),
+                ("x", "stop", if can_stop { BRASS } else { IDLE }),
                 ("esc", "close", BRASS),
             ],
         );
@@ -1660,6 +1962,185 @@ mod tests {
         assert_eq!(hint_key("D"), Some(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT)));
         assert_eq!(hint_key("↑↓"), None);
         assert_eq!(hint_key("wheel"), None);
+    }
+
+    #[test]
+    fn lists_move_only_when_they_must() {
+        let scroll = Cell::new(0);
+        let top = |sel: usize| follow(&scroll, sel, sel + 1, 10, 60);
+        assert_eq!(top(9), 0);
+        assert_eq!(top(10), 1);
+        assert_eq!(top(59), 50);
+        // Moving back up inside the window, or clicking a row in it.
+        assert_eq!(top(55), 50);
+        assert_eq!(top(50), 50);
+        assert_eq!(top(49), 49);
+        // The list got shorter.
+        assert_eq!(follow(&scroll, 3, 4, 10, 5), 0);
+        // A window smaller than the row keeps the row's first line.
+        assert_eq!(follow(&Cell::new(0), 6, 8, 1, 20), 6);
+    }
+
+    #[test]
+    fn inputs_keep_the_cursor_in_view() {
+        let text = |l: Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
+        assert_eq!(text(input_line(&Input::default(), 10, "hint")), "▏hint");
+        assert_eq!(text(input_line(&"abc".into(), 10, "")), "abc▏");
+        assert_eq!(text(input_line(&"abcdefghijkl".into(), 8, "")), "…ghijkl▏");
+        let name = Input::file_name("a-rather-long-name.tar");
+        let line = input_line(&name, 12, "");
+        assert_eq!(line.spans[1].content, ".");
+        assert_eq!(text(line), "…ng-name.tar");
+        for w in 1..30 {
+            assert!(input_line(&name, w, "").width() <= w.max(2), "{w}");
+        }
+    }
+
+    #[test]
+    fn long_lines_scroll_sideways() {
+        assert_eq!(window("0123456789", 0, 5), "0123…");
+        assert_eq!(window("0123456789", 2, 5), "…345…");
+        assert_eq!(window("0123456789", 4, 6), "…56789");
+        assert_eq!(window("012", 8, 6), "");
+    }
+
+    /// Every screen and card, at every size from far too small up: nothing
+    /// may draw outside the window, because that ends all open sessions.
+    #[test]
+    fn nothing_draws_outside_the_window() {
+        use crate::app::{DownloadAsk, Form, PathInput};
+        use crate::onboarding::{Onboarding, STEPS, Setup};
+        use crate::tailscale::{Device, Tailnet, merge};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, false);
+        let long = "a-really-rather-long-name-that-will-not-fit-anywhere-at-all-".repeat(3);
+        let device = |name: &str, online| Device {
+            name: name.into(),
+            dns_name: format!("{name}.tail1234.ts.net"),
+            ips: vec!["100.64.0.2".parse().unwrap()],
+            os: "linux".into(),
+            online,
+            last_seen: Some(1),
+            mine: true,
+            tailscale_ssh: true,
+        };
+        let config = [&long, "pi", "nas"].map(|a| Host { source: Some("/etc/ssh".into()), ..Host::new(a) });
+        let devices = vec![device("pi", false), device("media", true), device(&long, true), device("attic", false)];
+        app.hosts = merge(&config, Some(&Tailnet { name: "t".into(), dns: true, devices }));
+        app.hosts_loaded = true;
+
+        let alias = || long.clone();
+        let form = |error: Option<String>, focus| {
+            Popup::HostForm(Form {
+                editing: None,
+                tailnet: None,
+                file: long.clone().into(),
+                fields: [long.as_str(), "", "", "", ""].map(Input::from),
+                focus,
+                error,
+            })
+        };
+        let name = |op, error| {
+            Popup::Name(NameInput { alias: alias(), dir: alias(), op, input: Input::file_name(&long), error })
+        };
+        let preview = |body| {
+            let (path, name) = (alias(), alias());
+            Popup::Preview(Preview {
+                alias: alias(),
+                path,
+                name,
+                size: 1 << 40,
+                body,
+                scroll: 150,
+                shift: 16,
+                widest: 900,
+                cols: Cell::new(1),
+                page: Cell::new(1),
+            })
+        };
+        let forwards = |input: Option<&str>, error| {
+            Popup::Forwards(Forwards { alias: alias(), selected: 0, input: input.map(Input::from), error })
+        };
+        let bad = || Some(alias());
+        let popups = vec![
+            None,
+            Some(Popup::Help(Cell::new(u16::MAX))),
+            Some(form(None, 0)),
+            Some(form(bad(), 4)),
+            Some(name(NameOp::Mkdir, None)),
+            Some(name(NameOp::Rename(alias()), bad())),
+            Some(name(NameOp::GoTo, bad())),
+            Some(preview(PreviewBody::Loading)),
+            Some(preview(PreviewBody::Binary)),
+            Some(preview(PreviewBody::Failed(alias()))),
+            Some(preview(PreviewBody::Text(vec![long.clone(); 200], true))),
+            Some(forwards(None, bad())),
+            Some(forwards(Some(""), None)),
+            Some(forwards(Some("8080:3000"), None)),
+            Some(forwards(Some("socks"), bad())),
+            Some(Popup::ConfirmQuit(3)),
+            Some(Popup::ConfirmClose(alias())),
+            Some(Popup::ConfirmDelete { alias: alias(), file: long.clone().into() }),
+            Some(Popup::ConfirmRemove { alias: alias(), dir: alias(), name: alias(), is_dir: true }),
+            Some(Popup::CopyKey { alias: alias(), key_path: long.clone().into(), key: alias() }),
+            Some(Popup::Upload(PathInput {
+                alias: alias(),
+                remote_dir: alias(),
+                input: long.as_str().into(),
+                suggestions: vec![alias(); 8],
+                error: bad(),
+            })),
+            Some(Popup::Download(DownloadAsk {
+                alias: alias(),
+                remote_path: alias(),
+                name: alias(),
+                size: 1,
+                is_dir: false,
+                target: long.clone().into(),
+            })),
+        ];
+        let sizes: Vec<(u16, u16)> = [1, 20, 59, 60, 61, 72, 99, 100, 116, 150, 220]
+            .into_iter()
+            .flat_map(|w| [1, 5, 13, 14, 15, 16, 18, 20, 24, 40].map(|h| (w, h)))
+            .collect();
+        let check = |app: &mut App| {
+            for &(w, h) in &sizes {
+                let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+                t.draw(|f| {
+                    app.apply_area(f.area());
+                    draw(f, app);
+                })
+                .unwrap();
+            }
+        };
+        for popup in popups {
+            app.popup = popup;
+            for (focus, show_all) in [(Focus::Machines, true), (Focus::Shell, false), (Focus::Files, false)] {
+                (app.focus, app.show_all) = (focus, show_all);
+                // Cards cover the list; walk through it only without one.
+                let rows = if app.popup.is_none() { app.hosts.len() } else { 1 };
+                for selected in 0..rows {
+                    app.selected = selected;
+                    check(&mut app);
+                }
+            }
+        }
+        app.popup = None;
+        for step in 0..STEPS {
+            app.onboarding = Some(Onboarding {
+                step,
+                setup: Setup { ssh_version: bad(), pubkey: bad().map(Into::into), downloads: long.clone().into() },
+            });
+            check(&mut app);
+        }
+        app.onboarding = None;
+        (app.searching, app.filter) = (true, "pi".into());
+        check(&mut app);
+        app.hosts.clear();
+        app.tailnet = Status::Off("signed out");
+        check(&mut app);
     }
 
     #[test]

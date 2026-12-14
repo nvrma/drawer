@@ -25,6 +25,8 @@ To try drawer against a test setup without touching your own `~/.ssh/config`, po
 DRAWER_CONFIG=/tmp/test-ssh-config cargo run
 ```
 
+Add `DRAWER_NO_TAILSCALE=1` to leave out your tailnet. To try other tailnets, put a script named `tailscale` first on your `PATH` that prints some `tailscale status --json` output.
+
 ## Where things live
 
 | File | What it does |
@@ -39,6 +41,8 @@ DRAWER_CONFIG=/tmp/test-ssh-config cargo run
 | `src/transfer.rs` | downloads and uploads |
 | `src/configedit.rs` | safe edits to ssh config files |
 | `src/hosts.rs` | reading `~/.ssh/config` |
+| `src/tailscale.rs` | listing tailnet machines and merging them with the config's |
+| `src/input.rs` | the one-line text field |
 | `src/download.rs` | local file naming and no-overwrite logic |
 
 The interface follows [DESIGN.md](DESIGN.md). In short:
@@ -46,7 +50,8 @@ The interface follows [DESIGN.md](DESIGN.md). In short:
 - yellow means "you can press this now";
 - each machine keeps one colour everywhere;
 - no animations;
-- anything drawn as a key hint should be clickable (use `actions()` in `ui.rs`).
+- anything drawn as a key hint should be clickable (use `actions()` in `ui.rs`);
+- draw text with `put()`, which can't write outside the window. A new card belongs in the `nothing_draws_outside_the_window` test.
 
 ## Pull requests
 

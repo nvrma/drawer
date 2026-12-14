@@ -8,7 +8,7 @@ colors:
   row-selected: "ansi 8 (bright black) background"
   text: "default foreground"
   secondary: "ansi 7 (white)"
-  faint: "ansi 8 (bright black)"
+  faint: "default foreground, dim"
   rule: "ansi 8 (bright black)"
   focus-rule: "ansi 4 (blue)"
   live: "ansi 3 (yellow)"
@@ -101,7 +101,7 @@ components:
 
 A machine room you browse like a library card catalog: machines are drawers with coloured guide tabs, files are catalog cards in tidy columns, and a download is a checkout whose slip gets a DATE DUE stamp that stays on the file's row. The catalog lives in structure, not paint: the owner asked for the app to match the terminal completely, so the palette is the terminal theme itself.
 
-Colour does jobs, not decoration. Default, white and bright black carry the text hierarchy. A blue top rule marks the one focused pane. Yellow is reserved for what can be acted on right now. Each machine keeps one accent across its sidebar tab, shell tab and files breadcrumb. State changes are instant steps; nothing eases.
+Colour does jobs, not decoration. Default, white and dimmed default carry the text hierarchy. A blue top rule marks the one focused pane. Yellow is reserved for what can be acted on right now. Each machine keeps one accent across its sidebar tab, shell tab and files breadcrumb. State changes are instant steps; nothing eases.
 
 **Key Characteristics:**
 - Terminal background everywhere; panes separated by bright-black hairlines, not fills.
@@ -132,14 +132,14 @@ All roles map to terminal slots (see frontmatter). Changing the terminal theme r
 - **Selected Row** (ansi 8 bg): selection fill for drawers and file rows.
 - **Text** (default fg): primary text and names.
 - **Secondary** (ansi 7): hint labels, unfocused titles, sizes, icons; the readable text colour on a selected row.
-- **Faint** (ansi 8): metadata in italic, counts, disabled keys, borders. Never drawn on a selected row.
+- **Faint** (default fg with the dim attribute): metadata in italic, counts, disabled keys, machines that are offline. Never drawn on a selected row. Not ansi 8, which is close to the background in many themes and is the background in Solarized Dark; ansi 8 is for borders and fills only.
 
 ### Named Rules
 **The Brass Is Live Rule.** Brass means "press this now". A key whose action cannot run right now (for example `d` on a folder) drops to a faint key and a faint italic label.
 
 **The One Hue Per Machine Rule.** A machine's tab hue is the same in the sidebar, the shell tab, the files breadcrumb and any popup that names it. Never assign hues by list position.
 
-**The Faint Never Selects Rule.** Faint (ansi 8) is the selected-row fill, so any faint element inside a selected row switches to secondary (ansi 7).
+**The Faint Never Selects Rule.** Dimmed text sinks into the selected-row fill, so any faint element inside a selected row switches to secondary (ansi 7).
 
 **The Held Alarm Rule.** A drawer that dropped or failed keeps its error-coloured message in place of the address until the machine is selected.
 
@@ -173,8 +173,9 @@ Three columns on the terminal background above a one-row key legend.
 - **Below 100 col** the files pane replaces the shell while it has focus; only two columns show.
 - **Below 60 × 14** the screen shows a centred "drawer needs a bigger window" notice and nothing else.
 - **Zoom** (`alt+z`) gives the shell the whole body; the machines and files panes are not drawn. Focusing another pane ends the zoom.
-- **Footer** is one row on the terminal background: key hints on the left separated by 3 col, status (toast or transfer) right-aligned. Hints are dropped whole from the end until both fit; never truncated mid-hint.
-- **Drawers** are two rows (alias plus state glyph, then address) with one row of air between, so a 3-row pitch.
+- **Footer** is one row on the terminal background: key hints on the left separated by 3 col, status (toast or transfer) right-aligned. Hints are dropped whole from the end until both fit; never truncated mid-hint. `? help` is dropped last. Only keys that can act in the current state are shown.
+- **Drawers** are two rows (alias plus state glyph, then address) with one row of air between, so a 3-row pitch. When the list doesn't fit, the air goes first and the pitch becomes 2.
+- **Lists** scroll only when the selection would leave the window, so a click never moves the row under the pointer. A list that overflows shows its position as a heavy `┃` on the pane's right border, in secondary.
 - **Files pane** stacks breadcrumb row, ruled hairline row, list, and a status row at the bottom (`3 items · 1 hidden .`). The date-due stamp column is reserved only in folders that hold a downloaded file, so other folders keep the full name width.
 - **Popups** are centred cards (60 × 13 for download and transfer, 64 wide for help or 112 in two columns from 116 cols, 48 × 8 for confirms, nearly full-screen for preview) with 2 col inner side padding and 1 row top and bottom. Actions sit on the bottom row, 5 col apart.
 
@@ -198,10 +199,16 @@ Square box-drawing only. Light single lines (`┌─┐│`) for every border; t
 - **Internal Padding:** content starts at the inner edge; text-only notes inset 1 col.
 
 ### Machine Drawer (signature)
-Two rows on a 3-row pitch. Row 1: `▌` in machine hue, space, bold alias (live yellow when selected and focused), state glyph at the right edge (`●` ok, `◌` default foreground connecting, `✕` err, `○` faint ended). Row 2: `▌` again, address in faint italic (secondary italic when selected), or the held alarm in err. Selection fills both rows with row-selected. A faint count line (`4 machines · 1 open`) closes the pane.
+Two rows on a 3-row pitch. Row 1: `▌` in machine hue, space, bold alias (live yellow when selected and focused), state glyph at the right edge (`●` ok, `◌` default foreground connecting, `✕` err, `○` faint ended). Row 2: `▌` again, address in faint italic (secondary italic when selected), or the held alarm in err. Selection fills both rows with row-selected. A faint count line (`7 machines · 1 open · 3 hidden .`) closes the pane; its `.` is live yellow while the pane has focus.
+
+### Tailscale Section
+Machines from the tailnet follow the config's under a rule that carries its own name in secondary (`─ tailscale ─────`). It isn't a pane title, so it stays lowercase and unspaced. Row 2 says the user and system (`admin · linux`), since the name is already the address. An offline machine, wherever it comes from, has a faint regular name and `offline · 3d ago`; its hue stays. When Tailscale is installed but not connected, the rule says so (`tailscale off`, `tailscale signed out`) and nothing is listed.
 
 ### Shell Tab
 The shell pane's title is a solid chip in the machine's hue with the alias in bold ansi-0 text, padded 1 col each side, followed by a state word (secondary "connecting", faint "ended", err "couldn't connect") when not connected. The right of the top border carries, in secondary, active port forwards (`↔ :8080 :1080`) and, while scrolled back, `↑ N lines`, joined by a faint `·`. A dead session shows a reverse-free bar on the bottom row with the message and `enter`/`x` hints.
+
+### Idle and Connecting Cards
+With no session, the shell pane centres the alias in its hue, the address in the default foreground, one faint italic line of facts (`linux · online`, or the config file it comes from), then what you can do: `enter connect · e edit`, or `e save to ssh config` for a tailnet machine. While ssh is silent it shows `Connecting… 0:09` and `ctrl+c give up`, plus a faint hint once it has taken a while. The card goes as soon as ssh prints anything. The time is a counter, not an animation.
 
 ### Text Selection
 Mouse-selected shell text takes the selected-row fill (ansi 8) with default-foreground text, replacing the remote colours under it for as long as it is shown. It is a stream selection, like a terminal's: from the start cell to the end of its row, whole rows between, and the end row up to the end cell. A key press or a new click clears it. Copying confirms with an ok toast (`Copied 42 characters`).
@@ -224,10 +231,13 @@ Card titled `D O W N L O A D`. Left: bold file name; size in secondary, "from" i
 On `y`, the transfer card shows the DATE DUE box double-ruled in stamp magenta with the date centred (`10 NOV 2026`), and progress as a heavy magenta line (`━`) filling a light rule line (`─`), with secondary stats below. After the download, that file's row carries `✓10 NOV` in bold stamp magenta for the session.
 
 ### Status Line and Toast
-Right side of the footer. Toasts take the tone colour (ok, err, default foreground); an active transfer shows `↓ name 42%` in stamp magenta, with `+N` for more.
+Right side of the footer. Toasts take the tone colour (ok, err, default foreground); an active transfer shows `t ↓ name 42%` (`↑` for uploads) in stamp magenta with the `t` in live yellow, and `+N` for more.
 
 ### Machine Form (add / edit)
-Card titled `A D D   M A C H I N E` or `E D I T   M A C H I N E`. Five labelled fields (Name, Address, User, Port, Key file), each on a ruled underline; the active field's label and underline are live yellow with a `▏` caret, empty fields show a faint italic hint. "Saves to" names the exact config file. Validation errors appear in red bold above `tab next field · ctrl+s save · esc cancel`.
+Card titled `A D D   M A C H I N E` or `E D I T   M A C H I N E`. Five labelled fields (Name, Address, User, Port, Key file), each on a ruled underline; the active field's label and underline are live yellow with a `▏` caret, empty fields show a faint italic hint. "Saves to" names the exact config file. Validation errors appear in red bold above `tab next field · ctrl+s save · esc cancel`. For a tailnet machine the title is `S A V E   M A C H I N E` and focus starts on User, the one field Tailscale can't fill. In short windows the underlines go and each field takes one row.
+
+### Text Field
+One line with a `▏` caret at the end of the text; inside the text, the character under the cursor is drawn in reverse. Text that doesn't fit scrolls with the cursor, with `…` on the cut side.
 
 ### Delete Confirmation
 Names the machine (in its hue) and the exact file, states that a `.drawer.bak` backup is kept. The confirming `y` is drawn in error red, not yellow, and Enter never confirms.
@@ -236,10 +246,10 @@ Names the machine (in its hue) and the exact file, states that a `.drawer.bak` b
 Destination (`alias:/remote/dir`) on top, a single path field with yellow underline and caret, up to six faint italic completions below, `tab complete · enter upload · esc cancel`.
 
 ### Preview Card
-Nearly full-screen card titled `P R E V I E W`: bold file name, size in secondary, "on" in faint italic and the alias in its hue; the remote path in faint italic below; then a rule. Text in the default foreground with faint italic line numbers right-aligned in a gutter. Long lines are clipped with `…`, never wrapped. Bottom row: `d download · y copy path · esc close` on the left and the faint italic position (`41–80 of 200`, plus `first 512 KB of 4.0 MB` when cut short) on the right. Binary files get a two-line note instead of text.
+Nearly full-screen card titled `P R E V I E W`: bold file name, size in secondary, "on" in faint italic and the alias in its hue; the remote path in faint italic below; then a rule. Text in the default foreground with faint italic line numbers right-aligned in a gutter. Long lines are clipped with `…`, never wrapped; `←→` scroll sideways. Bottom row: `d download · y copy path · esc close` on the left and the faint italic position (`41–80 of 200`, plus `first 512 KB of 4.0 MB` when cut short) on the right. Binary files get a two-line note instead of text.
 
 ### Name Card
-Used for new folder and rename (`N E W   F O L D E R`, `R E N A M E`): `alias:/folder` with the alias in its hue, `was <old name>` in faint italic when renaming, then one input on a live-yellow underline with a `▏` caret, an error line in red bold, and `enter create|rename · esc cancel`.
+Used for new folder, rename and go to (`N E W   F O L D E R`, `R E N A M E`, `G O   T O`): `alias:/folder` with the alias in its hue, `was <old name>` in faint italic when renaming, then one input on a live-yellow underline with a `▏` caret, an error line in red bold, and `enter create|rename|go · esc cancel`.
 
 ### Delete Card
 `D E L E T E` or `D E L E T E   F O L D E R`: names the entry (bold) and the machine (hue), the full remote path in faint italic, and a plain secondary sentence that it can't be undone. The confirming `y` is error red; Enter never confirms.
@@ -250,7 +260,7 @@ Used for new folder and rename (`N E W   F O L D E R`, `R E N A M E`): `alias:/f
 ### Welcome Tour (onboarding, signature)
 A full-screen card shown on first launch (`drawer --welcome` or `w` in help repeats it), three steps with `●○○` progress and `← back · → next · esc skip`:
 - **Welcome:** a filing cabinet drawn in box-drawing characters, with the middle drawer (live yellow) pulled out past the frame and index cards inside carrying the user's first two machines in their tab colours. Beside it, the lowercase block-letter wordmark and a two-line description.
-- **Your setup:** live checks with `✓` (green) or `!` (yellow): the OpenSSH version, the machine count and source file with tabs, whether there's an SSH key (with the `K` tip, or the `ssh-keygen` command), and the Downloads folder.
+- **Your setup:** live checks with `✓` (green) or `!` (yellow): the OpenSSH version, the machine count and source file with tabs, how many machines Tailscale adds (no line if it isn't installed), whether there's an SSH key (with the `K` tip, or the `ssh-keygen` command), and the Downloads folder.
 - **How it works:** a miniature of the three panes, each with its keys and its `alt+N`.
 Finishing or skipping writes `$XDG_CONFIG_HOME/drawer/welcomed`.
 
@@ -268,7 +278,8 @@ Finishing or skipping writes `$XDG_CONFIG_HOME/drawer/welcomed`.
 ### Don't:
 - **Don't** use grey panes with a single neon accent or a function-key bar; that is the category default this world replaces.
 - **Don't** use stamp magenta for anything but checkout state (stamp, progress, transfer readout).
-- **Don't** put faint (ansi 8) text on a selected row (ansi 8 fill); use secondary (ansi 7).
+- **Don't** put faint text on a selected row (ansi 8 fill); use secondary (ansi 7).
+- **Don't** use ansi 8 for text.
 - **Don't** add easing, fades or spinners that animate between states.
 - **Don't** use rounded box-drawing corners (`╭╮`); every corner is square.
 - **Don't** assign machine hues by list order; hash the alias.

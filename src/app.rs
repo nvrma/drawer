@@ -15,17 +15,20 @@ use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Position, Rect};
 use russh_sftp::client::SftpSession;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::clipboard;
 use crate::configedit::{self, HostSpec};
 use crate::download;
 use crate::hosts::{self, Host, Scan};
+use crate::input::Input;
 use crate::keys;
 use crate::mouse::{self, Clicks, Selection};
 use crate::onboarding::{self, Onboarding};
 use crate::remote::{self, Entry, Forward, Kind};
 use crate::session::{self, Session, State};
+use crate::tailscale;
 use crate::transfer::{self, Progress};
 use crate::ui;
 
@@ -40,6 +43,10 @@ pub enum Msg {
     Output,
     HostsLoaded(Scan),
     HostResolved(Host),
+    /// What Tailscale answered; None if it took too long.
+    Tailnet(Option<tailscale::Status>),
+    /// How `ssh` would reach a tailnet machine; its alias is the destination.
+    DeviceResolved(Host),
     SftpReady {
         session: u64,
         sftp: Arc<SftpSession>,
@@ -80,6 +87,12 @@ pub enum Msg {
         cancel: bool,
         result: Result<(), String>,
     },
+    /// Where a typed path leads: the folder, and a file to select in it.
+    Located {
+        session: u64,
+        typed: Input,
+        result: Result<(String, Option<String>), String>,
+    },
 }
 
 pub struct DownloadAsk {
@@ -95,7 +108,7 @@ pub const FORM_LABELS: [&str; 5] = ["Name", "Address", "User", "Port", "Key file
 pub const FORM_HINTS: [&str; 5] = [
     "short name, e.g. proxmox",
     "IP or hostname",
-    "optional",
+    "optional, e.g. root",
     "optional, default 22",
     "optional, e.g. ~/.ssh/id_ed25519",
 ];
@@ -103,16 +116,18 @@ pub const FORM_HINTS: [&str; 5] = [
 pub struct Form {
     /// Alias being edited; None when adding.
     pub editing: Option<String>,
+    /// The tailnet machine being saved to the config, by its listed name.
+    pub tailnet: Option<String>,
     /// Config file the machine is written to.
     pub file: PathBuf,
-    pub fields: [String; 5],
+    pub fields: [Input; 5],
     pub focus: usize,
     pub error: Option<String>,
 }
 
 impl Form {
     fn spec(&self) -> HostSpec {
-        let [alias, hostname, user, port, identity_file] = self.fields.clone();
+        let [alias, hostname, user, port, identity_file] = self.fields.each_ref().map(|f| f.as_str().to_string());
         HostSpec { alias, hostname, user, port, identity_file }
     }
 }
@@ -120,10 +135,14 @@ impl Form {
 pub struct PathInput {
     pub alias: String,
     pub remote_dir: String,
-    pub input: String,
+    pub input: Input,
     pub suggestions: Vec<String>,
     pub error: Option<String>,
 }
+
+/// How often Tailscale is asked who's online. The answer is local and takes a
+/// few milliseconds.
+const TAILNET_EVERY: Duration = Duration::from_secs(10);
 
 /// Bytes of a file read for preview.
 pub const PREVIEW_LIMIT: usize = 512 * 1024;
@@ -143,6 +162,11 @@ pub struct Preview {
     pub size: u64,
     pub body: PreviewBody,
     pub scroll: usize,
+    /// Columns scrolled sideways, and the width of the longest line.
+    pub shift: usize,
+    pub widest: usize,
+    /// Text columns on screen, written while drawing.
+    pub cols: Cell<usize>,
     /// Text rows on screen, written while drawing (for paging).
     pub page: Cell<usize>,
 }
@@ -187,14 +211,16 @@ pub fn preview_lines(bytes: &[u8]) -> Option<Vec<String>> {
 pub enum NameOp {
     Mkdir,
     Rename(String),
+    /// Jump to a typed path.
+    GoTo,
 }
 
-/// One-line name entry for a new folder or a rename.
+/// One-line entry for a new folder, a rename, or a path to go to.
 pub struct NameInput {
     pub alias: String,
     pub dir: String,
     pub op: NameOp,
-    pub input: String,
+    pub input: Input,
     pub error: Option<String>,
 }
 
@@ -202,15 +228,15 @@ pub struct NameInput {
 pub struct Forwards {
     pub alias: String,
     pub selected: usize,
-    pub input: Option<String>,
+    pub input: Option<Input>,
     pub error: Option<String>,
 }
 
 pub enum Popup {
     Download(DownloadAsk),
     Transfer(u64),
-    /// Scroll offset, for short windows.
-    Help(u16),
+    /// Scroll offset, for short windows. Drawing keeps it in range.
+    Help(Cell<u16>),
     Preview(Preview),
     Name(NameInput),
     ConfirmRemove {
@@ -271,6 +297,8 @@ pub enum Hit {
     File(usize),
     /// A key hint: clicking it presses the key.
     Key(KeyEvent),
+    /// The transfer readout: clicking it opens the transfer's card.
+    Transfers,
     /// A popup card's area (clicks outside it may close it).
     Card,
 }
@@ -300,9 +328,30 @@ pub struct App {
     /// Every (alias, file) from the last config scan, for choosing where new
     /// machines go.
     scan_hosts: Vec<(String, PathBuf)>,
+    /// Machines from the ssh config. `hosts` is these plus the tailnet's.
+    config: Vec<Host>,
+    /// Config machines whose address ssh hasn't told us yet.
+    unresolved: HashSet<String>,
+    /// What Tailscale last said.
+    pub tailnet: tailscale::Status,
+    tailnet_on: bool,
+    /// Tailnet machines wait for the config's addresses the first time, so
+    /// one that's in both never shows up twice.
+    tailnet_ready: bool,
+    tailnet_busy: bool,
+    tailnet_asked: Instant,
+    /// User and port per tailnet destination, as ssh resolves them.
+    resolved: HashMap<String, Host>,
+    asked: HashSet<String>,
+    /// Keeps a long machine list from starting hundreds of `ssh -G` at once.
+    resolvers: Arc<Semaphore>,
+    /// Also list tailnet machines that are offline or other people's.
+    pub show_all: bool,
+    /// First row of the machine list on screen.
+    pub machines_scroll: Cell<usize>,
     pub selected: usize,
     pub focus: Focus,
-    pub filter: String,
+    pub filter: Input,
     pub searching: bool,
     pending_select: Option<String>,
     pub sessions: HashMap<String, Session>,
@@ -339,9 +388,21 @@ impl App {
             hosts: Vec::new(),
             hosts_loaded: false,
             scan_hosts: Vec::new(),
+            config: Vec::new(),
+            unresolved: HashSet::new(),
+            tailnet: tailscale::Status::Absent,
+            tailnet_on: tailscale::enabled(),
+            tailnet_ready: false,
+            tailnet_busy: false,
+            tailnet_asked: Instant::now(),
+            resolved: HashMap::new(),
+            asked: HashSet::new(),
+            resolvers: Arc::new(Semaphore::new(16)),
+            show_all: false,
+            machines_scroll: Cell::new(0),
             selected: 0,
             focus: Focus::Machines,
-            filter: String::new(),
+            filter: Input::default(),
             searching: false,
             pending_select: None,
             sessions: HashMap::new(),
@@ -382,19 +443,44 @@ impl App {
         self.sessions.get_mut(&alias)
     }
 
-    /// Indices of hosts matching the search filter, in order.
+    /// A tailnet machine that's offline or someone else's, kept out of the
+    /// way until asked for. Never one you have open.
+    fn is_tucked_away(&self, h: &Host) -> bool {
+        h.is_tailnet()
+            && h.device.as_ref().is_none_or(|d| !d.online || !d.mine)
+            && !self.sessions.contains_key(&h.alias)
+    }
+
+    /// Indices of listed machines, in order. Searching looks through every
+    /// machine, including the ones that are tucked away.
     pub fn visible_hosts(&self) -> Vec<usize> {
-        let q = self.filter.to_lowercase();
+        let q = self.filter.as_str().to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&q);
         self.hosts
             .iter()
             .enumerate()
             .filter(|(_, h)| {
-                q.is_empty()
-                    || h.alias.to_lowercase().contains(&q)
-                    || h.hostname.as_deref().is_some_and(|n| n.to_lowercase().contains(&q))
+                if q.is_empty() {
+                    return self.show_all || !self.is_tucked_away(h);
+                }
+                has(&h.alias)
+                    || h.hostname.as_deref().is_some_and(has)
+                    || h.device
+                        .as_ref()
+                        .is_some_and(|d| has(&d.dns_name) || d.ips.iter().any(|ip| has(&ip.to_string())))
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Whether there's anything for `.` to show or tuck away.
+    pub fn can_hide_hosts(&self) -> bool {
+        self.hosts.iter().any(|h| self.is_tucked_away(h))
+    }
+
+    /// How many machines `.` would reveal.
+    pub fn hidden_hosts(&self) -> usize {
+        if self.show_all { 0 } else { self.hosts.iter().filter(|h| self.is_tucked_away(h)).count() }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -409,10 +495,29 @@ impl App {
 
     fn snap_selection(&mut self) {
         let vis = self.visible_hosts();
-        if !vis.contains(&self.selected)
-            && let Some(&first) = vis.first()
+        // The nearest machine still listed, so the cursor doesn't jump away.
+        if let Some(&near) = vis.iter().min_by_key(|i| i.abs_diff(self.selected)) {
+            self.selected = near;
+        }
+    }
+
+    /// While searching, the likeliest machine is selected so enter can follow
+    /// right away: the name itself, then names that start with or contain it.
+    fn select_best_match(&mut self) {
+        let q = self.filter.as_str().to_lowercase();
+        let rank = |i: &usize| {
+            let name = self.hosts[*i].alias.to_lowercase();
+            match name.find(&q) {
+                Some(0) if name == q => 0,
+                Some(0) => 1,
+                Some(_) => 2,
+                None => 3,
+            }
+        };
+        if !q.is_empty()
+            && let Some(best) = self.visible_hosts().into_iter().min_by_key(rank)
         {
-            self.selected = first;
+            self.selected = best;
         }
     }
 
@@ -433,7 +538,7 @@ impl App {
     /// hits count.
     fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
         let hits = self.hits.borrow();
-        let start = if self.popup.is_some() {
+        let start = if self.popup.is_some() || self.onboarding.is_some() {
             hits.iter().rposition(|(_, h)| matches!(h, Hit::Card)).unwrap_or(hits.len())
         } else {
             0
@@ -451,47 +556,137 @@ impl App {
     }
 
     fn on_hosts(&mut self, scan: Scan) {
-        let keep = self.pending_select.take().or_else(|| self.current_host().map(|h| h.alias.clone()));
-        let old: HashMap<String, Host> = self.hosts.drain(..).map(|h| (h.alias.clone(), h)).collect();
-        self.hosts = scan
+        let old: HashMap<String, Host> = self.hosts.iter().map(|h| (h.alias.clone(), h.clone())).collect();
+        self.config = scan
             .hosts
             .iter()
             .map(|(a, file)| {
                 let mut h = old.get(a).cloned().unwrap_or_else(|| Host::new(a.clone()));
                 h.source = Some(file.clone());
+                h.dest = None;
+                h.device = None;
                 h
             })
             .collect();
-        // Sessions for machines removed from the config stay listed until closed.
-        for alias in self.sessions.keys() {
-            if !self.hosts.iter().any(|h| &h.alias == alias) {
-                self.hosts.push(Host::new(alias.clone()));
-            }
-        }
-        self.selected = keep
-            .and_then(|k| self.hosts.iter().position(|h| h.alias == k))
-            .unwrap_or(0)
-            .min(self.hosts.len().saturating_sub(1));
-        self.snap_selection();
         self.hosts_loaded = true;
-        for (a, _) in &scan.hosts {
-            let tx = self.tx.clone();
-            let a = a.clone();
+        self.unresolved = self.config.iter().filter(|h| h.hostname.is_none()).map(|h| h.alias.clone()).collect();
+        // A changed `Host *` can change how tailnet machines are reached too.
+        self.asked.clear();
+        for h in &self.config {
+            let (tx, slots, alias) = (self.tx.clone(), Arc::clone(&self.resolvers), h.alias.clone());
             tokio::spawn(async move {
-                let _ = tx.send(Msg::HostResolved(hosts::resolve(&a).await));
+                let _slot = slots.acquire().await;
+                let _ = tx.send(Msg::HostResolved(hosts::resolve(&alias).await));
             });
         }
         self.scan_hosts = scan.hosts;
+        let keep = self.pending_select.take();
+        self.rebuild_hosts(keep);
+    }
+
+    /// Put the machine list together: the config's machines, then whatever
+    /// the tailnet adds. `keep` (or the current machine) stays selected.
+    fn rebuild_hosts(&mut self, keep: Option<String>) {
+        let keep = keep.or_else(|| self.hosts.get(self.selected).map(|h| h.alias.clone()));
+        let old = std::mem::take(&mut self.hosts);
+        self.tailnet_ready |= self.hosts_loaded && self.unresolved.is_empty();
+        let tailnet = match &self.tailnet {
+            tailscale::Status::On(t) if self.tailnet_ready => Some(t),
+            _ => None,
+        };
+        self.hosts = tailscale::merge(&self.config, tailnet);
+        for h in self.hosts.iter_mut().filter(|h| h.is_tailnet()) {
+            if let Some(r) = self.resolved.get(h.dest()) {
+                h.user = r.user.clone();
+                h.port = r.port;
+            }
+        }
+        // A machine that left the config or the tailnet stays listed until its
+        // session is closed.
+        let mut orphans: Vec<&String> =
+            self.sessions.keys().filter(|a| !self.hosts.iter().any(|h| &h.alias == *a)).collect();
+        orphans.sort();
+        let orphans: Vec<Host> = orphans
+            .into_iter()
+            .map(|a| {
+                let h = old.iter().find(|h| &h.alias == a).cloned().unwrap_or_else(|| Host::new(a.clone()));
+                Host { source: None, device: None, ..h }
+            })
+            .collect();
+        self.hosts.extend(orphans);
+        self.hosts.sort_by_key(|h| h.is_tailnet());
+        self.selected = keep
+            .and_then(|k| self.hosts.iter().position(|h| h.alias == k))
+            .unwrap_or(self.selected)
+            .min(self.hosts.len().saturating_sub(1));
+        self.snap_selection();
+    }
+
+    /// Ask Tailscale what's on the tailnet, unless it's still answering.
+    pub fn poll_tailnet(&mut self) {
+        if !self.tailnet_on || self.tailnet_busy {
+            return;
+        }
+        self.tailnet_busy = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Msg::Tailnet(tailscale::status().await));
+        });
+    }
+
+    /// Find out which user and port ssh would use for the tailnet machines on
+    /// screen, once each.
+    fn resolve_devices(&mut self) {
+        let dests: Vec<String> = self
+            .visible_hosts()
+            .into_iter()
+            .map(|i| &self.hosts[i])
+            .filter(|h| h.is_tailnet() && !self.asked.contains(h.dest()))
+            .map(|h| h.dest().to_string())
+            .collect();
+        for dest in dests {
+            self.asked.insert(dest.clone());
+            let (tx, slots) = (self.tx.clone(), Arc::clone(&self.resolvers));
+            tokio::spawn(async move {
+                let _slot = slots.acquire().await;
+                let _ = tx.send(Msg::DeviceResolved(hosts::resolve(&dest).await));
+            });
+        }
     }
 
     fn open_add_form(&mut self) {
         let file = configedit::add_target(&self.scan_hosts);
-        self.popup =
-            Some(Popup::HostForm(Form { editing: None, file, fields: Default::default(), focus: 0, error: None }));
+        self.popup = Some(Popup::HostForm(Form {
+            editing: None,
+            tailnet: None,
+            file,
+            fields: Default::default(),
+            focus: 0,
+            error: None,
+        }));
+    }
+
+    /// Save a tailnet machine to the ssh config, filled in as far as we know
+    /// it. The user name is what's usually missing, so typing starts there.
+    fn open_save_form(&mut self, h: &Host) {
+        let local = std::env::var("USER").unwrap_or_default();
+        let user = h.user.clone().filter(|u| *u != local).unwrap_or_default();
+        let port = h.port.filter(|p| *p != 22).map(|p| p.to_string()).unwrap_or_default();
+        self.popup = Some(Popup::HostForm(Form {
+            editing: None,
+            tailnet: Some(h.alias.clone()),
+            file: configedit::add_target(&self.scan_hosts),
+            fields: [h.alias.clone(), h.dest().to_string(), user, port, String::new()].map(Input::from),
+            focus: 2,
+            error: None,
+        }));
     }
 
     fn open_edit_form(&mut self) {
         let Some(h) = self.current_host().cloned() else { return };
+        if h.is_tailnet() {
+            return self.open_save_form(&h);
+        }
         let Some(file) = h.source.clone() else {
             return self.toast(format!("{} isn't in a config file", h.alias), Tone::Info);
         };
@@ -505,8 +700,9 @@ impl App {
             Ok(s) => {
                 self.popup = Some(Popup::HostForm(Form {
                     editing: Some(h.alias.clone()),
+                    tailnet: None,
                     file,
-                    fields: [s.alias, s.hostname, s.user, s.port, s.identity_file],
+                    fields: [s.alias, s.hostname, s.user, s.port, s.identity_file].map(Input::from),
                     focus: 1,
                     error: None,
                 }))
@@ -530,8 +726,16 @@ impl App {
                 self.popup = Some(Popup::HostForm(form));
                 return;
             }
-        } else if self.hosts.iter().any(|h| h.alias == spec.alias) {
+        } else if self.config.iter().any(|h| h.alias == spec.alias) {
             form.error = Some(format!("A machine named {} already exists", spec.alias));
+            self.popup = Some(Popup::HostForm(form));
+            return;
+        } else if form.tailnet.as_ref() != Some(&spec.alias)
+            && self.sessions.get(&spec.alias).is_some_and(|s| s.is_live())
+        {
+            // A tailnet machine of that name is open; its session would end up
+            // under the new machine.
+            form.error = Some(format!("Disconnect the {} on your tailnet first", spec.alias));
             self.popup = Some(Popup::HostForm(form));
             return;
         }
@@ -541,8 +745,8 @@ impl App {
         };
         match result {
             Ok(real) => {
-                let verb = if form.editing.is_some() { "Updated" } else { "Added" };
-                self.toast(format!("{verb} {} in {}", spec.alias, download::tilde(&real)), Tone::Good);
+                let (verb, to) = if form.editing.is_some() { ("Updated", "in") } else { ("Added", "to") };
+                self.toast(format!("{verb} {} {to} {}", spec.alias, download::tilde(&real)), Tone::Good);
                 self.filter.clear();
                 self.pending_select = Some(spec.alias);
                 self.load_hosts();
@@ -598,11 +802,13 @@ impl App {
     }
 
     fn copy_key(&mut self, alias: String, key: String) {
-        let Some(path) = self.sessions.get(&alias).map(|s| s.control_path.clone()) else { return };
+        let Some((dest, path)) = self.sessions.get(&alias).map(|s| (s.dest.clone(), s.control_path.clone())) else {
+            return;
+        };
         let tx = self.tx.clone();
         self.toast(format!("Copying key to {alias}…"), Tone::Info);
         tokio::spawn(async move {
-            let result = remote::install_key(&alias, &path, &key).await.map_err(|e| format!("{e:#}"));
+            let result = remote::install_key(&dest, &path, &key).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::KeyInstalled { alias, result });
         });
     }
@@ -623,7 +829,7 @@ impl App {
         let (rows, cols) = self.shell_size();
         let id = self.id();
         let tx = self.tx.clone();
-        match Session::spawn(id, &host.alias, rows, cols, &dir, move || {
+        match Session::spawn(id, &host.alias, host.dest(), rows, cols, &dir, move || {
             let _ = tx.send(Msg::Output);
         }) {
             Ok(s) => {
@@ -644,6 +850,43 @@ impl App {
         self.attention.remove(alias);
         if self.focus == Focus::Shell {
             self.focus = Focus::Machines;
+        }
+        self.rebuild_hosts(None);
+    }
+
+    /// Jump to the next machine with an open session, wrapping around.
+    fn next_open(&mut self) {
+        let open: Vec<usize> = (0..self.hosts.len())
+            .filter(|&i| self.sessions.get(&self.hosts[i].alias).is_some_and(|s| s.is_live()))
+            .collect();
+        match open.iter().find(|&&i| i > self.selected).or(open.first()) {
+            Some(&i) if i != self.selected => {
+                self.filter.clear();
+                self.searching = false;
+                self.selected = i;
+                self.focus = Focus::Shell;
+            }
+            Some(_) => self.toast("No other machine is open", Tone::Info),
+            None => self.toast("No machine is open", Tone::Info),
+        }
+    }
+
+    /// Bring a hidden transfer card back.
+    fn show_transfers(&mut self) {
+        if let Some(t) = self.transfers.first() {
+            self.popup = Some(Popup::Transfer(t.id));
+        }
+    }
+
+    /// The command that opens this machine in any terminal.
+    fn ssh_command(h: &Host) -> String {
+        let word = |s: &str| {
+            let plain = s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c));
+            if plain { s.to_string() } else { remote::shell_quote(s) }
+        };
+        match hosts::config_override() {
+            Some(f) => format!("ssh -F {} {}", word(&f.to_string_lossy()), word(h.dest())),
+            None => format!("ssh {}", word(h.dest())),
         }
     }
 
@@ -686,9 +929,9 @@ impl App {
         s.sftp_starting = true;
         s.files.loading = true;
         s.files.error = None;
-        let (id, alias, path, tx) = (s.id, s.alias.clone(), s.control_path.clone(), self.tx.clone());
+        let (id, dest, path, tx) = (s.id, s.dest.clone(), s.control_path.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let msg = match remote::connect(&alias, &path).await {
+            let msg = match remote::connect(&dest, &path).await {
                 Ok((sftp, home)) => Msg::SftpReady { session: id, sftp, home },
                 Err(e) => Msg::SftpFailed { session: id, error: format!("{e:#}") },
             };
@@ -719,9 +962,48 @@ impl App {
             Msg::Output => {}
             Msg::HostsLoaded(scan) => self.on_hosts(scan),
             Msg::HostResolved(h) => {
-                if let Some(slot) = self.hosts.iter_mut().find(|x| x.alias == h.alias) {
+                self.unresolved.remove(&h.alias);
+                if let Some(slot) = self.config.iter_mut().find(|x| x.alias == h.alias) {
                     let source = slot.source.take();
                     *slot = Host { source, ..h };
+                }
+                self.rebuild_hosts(None);
+            }
+            Msg::Tailnet(answer) => {
+                self.tailnet_busy = false;
+                self.tailnet_asked = Instant::now();
+                if let Some(status) = answer
+                    && status != self.tailnet
+                {
+                    self.tailnet = status;
+                    self.rebuild_hosts(None);
+                }
+            }
+            Msg::DeviceResolved(h) => {
+                self.resolved.insert(h.alias.clone(), h);
+                self.rebuild_hosts(None);
+            }
+            Msg::Located { session, typed, result } => {
+                let Some(s) = self.session_by_id(session) else { return };
+                let (alias, cwd) = (s.alias.clone(), s.files.cwd.clone());
+                match result {
+                    Ok((dir, file)) => {
+                        s.files.show_hidden |= file.as_ref().is_some_and(|f| f.starts_with('.'));
+                        s.files.pending_select = file;
+                        s.files.filter.clear();
+                        self.list_dir(&alias, dir);
+                    }
+                    // Back to the input with what was typed, to fix it.
+                    Err(e) if self.popup.is_none() => {
+                        self.popup = Some(Popup::Name(NameInput {
+                            alias,
+                            dir: cwd,
+                            op: NameOp::GoTo,
+                            input: typed,
+                            error: Some(e),
+                        }))
+                    }
+                    Err(e) => self.toast(e, Tone::Bad),
                 }
             }
             Msg::SftpReady { session, sftp, home } => {
@@ -794,7 +1076,10 @@ impl App {
                 {
                     p.body = match result {
                         Ok((bytes, more)) => match preview_lines(&bytes) {
-                            Some(lines) => PreviewBody::Text(lines, more),
+                            Some(lines) => {
+                                p.widest = lines.iter().map(|l| ui::width(l)).max().unwrap_or(0);
+                                PreviewBody::Text(lines, more)
+                            }
                             None => PreviewBody::Binary,
                         },
                         Err(e) => PreviewBody::Failed(e),
@@ -826,7 +1111,7 @@ impl App {
                         {
                             // Back to the input with what was typed, to fix it.
                             if !cancel {
-                                p.input = Some(fwd.spec());
+                                p.input = Some(fwd.spec().into());
                             }
                             p.error = Some(e);
                         }
@@ -906,11 +1191,16 @@ impl App {
         for a in need_sftp {
             self.start_sftp(&a);
         }
+        if self.tailnet_asked.elapsed() >= TAILNET_EVERY {
+            self.poll_tailnet();
+        }
+        self.resolve_devices();
         if self.toast.as_ref().is_some_and(|t| Instant::now() > t.until) {
             self.toast = None;
             changed = true;
         }
-        changed || !self.transfers.is_empty()
+        // Transfers and logins show how long they've been at it.
+        changed || !self.transfers.is_empty() || self.sessions.values().any(|s| s.state == State::Connecting)
     }
 
     // ---------------------------------------------------------------- input
@@ -948,10 +1238,16 @@ impl App {
 
     fn on_mouse(&mut self, m: MouseEvent) -> bool {
         use MouseEventKind as K;
+        let (x, y) = (m.column, m.row);
         if self.onboarding.is_some() {
+            if m.kind == K::Down(MouseButton::Left)
+                && let Some(Hit::Key(k)) = self.hit_at(x, y)
+            {
+                self.on_key(k);
+                return true;
+            }
             return false;
         }
-        let (x, y) = (m.column, m.row);
         // A drag that began in the shell follows the pointer anywhere.
         if let Some(grab) = self.grab
             && matches!(m.kind, K::Drag(_) | K::Up(_))
@@ -987,11 +1283,18 @@ impl App {
                 if let Some(sel) = &mut self.selection {
                     sel.dragging = false;
                 }
-                if button == MouseButton::Left
-                    && let Some(Hit::Key(k)) = self.hit_at(x, y)
-                {
-                    self.on_key(k);
-                    return true;
+                if button == MouseButton::Left {
+                    match self.hit_at(x, y) {
+                        Some(Hit::Key(k)) => {
+                            self.on_key(k);
+                            return true;
+                        }
+                        Some(Hit::Transfers) => {
+                            self.show_transfers();
+                            return true;
+                        }
+                        _ => {}
+                    }
                 }
                 if in_rect(self.panes.shell) {
                     self.focus = Focus::Shell;
@@ -1056,7 +1359,9 @@ impl App {
                 let up = m.kind == K::ScrollUp;
                 match &mut self.popup {
                     Some(Popup::Preview(p)) => p.scroll_by(if up { -(mouse::WHEEL_LINES as isize) } else { 3 }),
-                    Some(Popup::Help(s)) => *s = if up { s.saturating_sub(2) } else { s.saturating_add(2) },
+                    Some(Popup::Help(s)) => {
+                        s.set(if up { s.get().saturating_sub(2) } else { s.get().saturating_add(2) })
+                    }
                     Some(Popup::Forwards(p)) if p.input.is_none() => {
                         let n = self.sessions.get(&p.alias).map(|s| s.forwards.len()).unwrap_or(0);
                         p.selected =
@@ -1201,23 +1506,24 @@ impl App {
         let clean: String = text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
         match &mut self.popup {
             Some(Popup::HostForm(f)) => {
-                f.fields[f.focus].push_str(&clean);
+                f.fields[f.focus].insert(&clean);
                 f.error = None;
                 return;
             }
             Some(Popup::Upload(p)) => {
-                p.input.push_str(&clean);
+                p.input.insert(&clean);
+                p.suggestions = complete(p.input.as_str()).1;
                 p.error = None;
                 return;
             }
             Some(Popup::Name(p)) => {
-                p.input.push_str(&clean);
+                p.input.insert(&clean);
                 p.error = None;
                 return;
             }
             Some(Popup::Forwards(p)) => {
                 if let Some(input) = &mut p.input {
-                    input.push_str(&clean);
+                    input.insert(&clean);
                     p.error = None;
                 }
                 return;
@@ -1229,12 +1535,13 @@ impl App {
             && let Some(s) = self.current_session_mut()
             && s.files.filtering
         {
-            s.files.filter.push_str(&clean);
+            s.files.filter.insert(&clean);
             s.files.selected = 0;
             return;
         }
         if self.searching {
-            self.filter.push_str(&clean);
+            self.filter.insert(&clean);
+            self.select_best_match();
             self.snap_selection();
             return;
         }
@@ -1297,6 +1604,7 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Char('`') if alt => return self.next_open(),
             KeyCode::Char('q') if alt => return self.request_quit(),
             _ => {}
         }
@@ -1314,7 +1622,7 @@ impl App {
 
     fn on_common_key(&mut self, k: KeyEvent) -> bool {
         match k.code {
-            KeyCode::Char('?') => self.popup = Some(Popup::Help(0)),
+            KeyCode::Char('?') => self.popup = Some(Popup::Help(Cell::new(0))),
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.request_quit(),
             _ => return false,
@@ -1331,19 +1639,18 @@ impl App {
             KeyCode::Enter => {
                 self.searching = false;
                 self.connect_selected();
+                // The search did its job; the whole list is back next time.
+                self.filter.clear();
             }
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
-            KeyCode::Backspace => {
-                self.filter.pop();
+            _ => {
+                let before = self.filter.as_str().to_string();
+                self.filter.key(k, 64);
+                if self.filter.as_str() != before {
+                    self.select_best_match();
+                }
             }
-            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => self.filter.clear(),
-            KeyCode::Char(c)
-                if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) && self.filter.len() < 64 =>
-            {
-                self.filter.push(c)
-            }
-            _ => {}
         }
         self.snap_selection();
     }
@@ -1362,13 +1669,32 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.move_selection(isize::MAX / 2),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.connect_selected(),
             KeyCode::Char('/') => self.searching = true,
-            KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.snap_selection();
+            }
+            KeyCode::Char('.') if self.can_hide_hosts() => {
+                self.show_all = !self.show_all;
+                self.snap_selection();
+            }
+            KeyCode::Char('t') => self.show_transfers(),
+            KeyCode::Char('y') => {
+                if let Some(h) = self.current_host() {
+                    let cmd = Self::ssh_command(h);
+                    clipboard::copy(&cmd);
+                    self.toast(format!("Copied {cmd}"), Tone::Good);
+                }
+            }
             KeyCode::Char('a') => self.open_add_form(),
             KeyCode::Char('e') => self.open_edit_form(),
             KeyCode::Char('D') => {
                 if let Some(h) = self.current_host() {
                     match h.source.clone() {
                         Some(file) => self.popup = Some(Popup::ConfirmDelete { alias: h.alias.clone(), file }),
+                        None if h.is_tailnet() => {
+                            let msg = format!("{} comes from Tailscale; remove it in the admin console", h.alias);
+                            self.toast(msg, Tone::Info)
+                        }
                         None => {
                             let msg = format!("{} isn't in a config file", h.alias);
                             self.toast(msg, Tone::Info)
@@ -1390,7 +1716,9 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.load_hosts();
-                self.toast("Reloaded ssh config", Tone::Info);
+                self.poll_tailnet();
+                let what = if self.tailnet == tailscale::Status::Absent { "" } else { " and Tailscale" };
+                self.toast(format!("Reloaded ssh config{what}"), Tone::Info);
             }
             KeyCode::Tab => self.focus = Focus::Shell,
             KeyCode::BackTab => self.focus = Focus::Files,
@@ -1409,6 +1737,7 @@ impl App {
                 KeyCode::Enter => self.connect_selected(),
                 KeyCode::Tab => self.focus = Focus::Files,
                 KeyCode::BackTab => self.focus = Focus::Machines,
+                KeyCode::Char('e') => self.open_edit_form(),
                 _ => {
                     self.on_common_key(k);
                 }
@@ -1472,23 +1801,16 @@ impl App {
             KeyCode::Enter => f.filtering = false,
             KeyCode::Up => f.selected = f.selected.saturating_sub(1),
             KeyCode::Down => f.selected = (f.selected + 1).min(f.visible().len().saturating_sub(1)),
-            KeyCode::Backspace => {
-                if f.filter.pop().is_none() {
-                    f.filtering = false;
+            KeyCode::Backspace if f.filter.is_empty() => f.filtering = false,
+            _ => {
+                let before = f.filter.as_str().len();
+                f.filter.key(k, 128);
+                match f.filter.as_str().len() {
+                    n if n > before => f.selected = 0,
+                    n if n < before => f.select_name(cur.as_deref()),
+                    _ => {}
                 }
-                f.select_name(cur.as_deref());
             }
-            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                f.filter.clear();
-                f.select_name(cur.as_deref());
-            }
-            KeyCode::Char(c)
-                if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) && f.filter.len() < 128 =>
-            {
-                f.filter.push(c);
-                f.selected = 0;
-            }
-            _ => {}
         }
     }
 
@@ -1502,6 +1824,9 @@ impl App {
         match k.code {
             KeyCode::Tab => return self.focus = Focus::Machines,
             KeyCode::BackTab => return self.focus = Focus::Shell,
+            KeyCode::Char('t') => return self.show_transfers(),
+            // Nothing to browse yet: enter does what it does everywhere else.
+            KeyCode::Enter if !self.current_session().is_some_and(|s| s.is_live()) => return self.connect_selected(),
             _ => {}
         }
         let Some(alias) = self.current_host().map(|h| h.alias.clone()) else { return };
@@ -1581,6 +1906,7 @@ impl App {
             KeyCode::Char('~') => Act::List(f.home.clone()),
             KeyCode::Char('u') => Act::Upload(f.cwd.clone()),
             KeyCode::Char('n') => Act::Name(NameOp::Mkdir),
+            KeyCode::Char(':') => Act::Name(NameOp::GoTo),
             KeyCode::Char('c') => Act::Cd(f.cwd.clone()),
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace if f.cwd != "/" => {
                 f.came_from = f.cwd.trim_end_matches('/').rsplit('/').next().map(str::to_string);
@@ -1626,15 +1952,16 @@ impl App {
             }
             Act::Upload(dir) => {
                 let start = download::tilde(&dirs::home_dir().unwrap_or_default()) + "/";
-                let mut p = PathInput { alias, remote_dir: dir, input: start, suggestions: Vec::new(), error: None };
-                p.suggestions = complete(&p.input).1;
+                let mut p =
+                    PathInput { alias, remote_dir: dir, input: start.into(), suggestions: Vec::new(), error: None };
+                p.suggestions = complete(p.input.as_str()).1;
                 self.popup = Some(Popup::Upload(p));
             }
             Act::Preview(e) => self.open_preview(&alias, &cwd, &e),
             Act::Name(op) => {
                 let input = match &op {
-                    NameOp::Rename(old) => old.clone(),
-                    NameOp::Mkdir => String::new(),
+                    NameOp::Rename(old) => Input::file_name(old),
+                    NameOp::Mkdir | NameOp::GoTo => Input::default(),
                 };
                 self.popup = Some(Popup::Name(NameInput { alias, dir: cwd, op, input, error: None }));
             }
@@ -1676,6 +2003,9 @@ impl App {
             size: e.size,
             body: PreviewBody::Loading,
             scroll: 0,
+            shift: 0,
+            widest: 0,
+            cols: Cell::new(80),
             page: Cell::new(10),
         }));
     }
@@ -1711,9 +2041,26 @@ impl App {
                 NameOp::Rename(old) => {
                     remote::rename(&sftp, &remote::join(&dir, old), &target).await.map(|_| format!("Renamed to {name}"))
                 }
+                NameOp::GoTo => return,
             };
             let select = result.is_ok().then_some(name);
             let _ = tx.send(Msg::FileOp { session: id, dir, select, result });
+        });
+    }
+
+    /// Show a typed path in the files pane.
+    fn go_to(&mut self, p: NameInput) {
+        let Some(s) = self.sessions.get(&p.alias) else { return };
+        let Some(sftp) = s.files.sftp.clone() else {
+            return self.toast("The file browser isn't connected", Tone::Bad);
+        };
+        let path = remote::absolute(p.input.as_str(), &p.dir, &s.files.home);
+        let (session, tx, typed) = (s.id, self.tx.clone(), p.input);
+        tokio::spawn(async move {
+            let result = remote::locate(&sftp, &path)
+                .await
+                .map_err(|e| if e.to_lowercase().contains("no such file") { format!("Nothing at {path}") } else { e });
+            let _ = tx.send(Msg::Located { session, typed, result });
         });
     }
 
@@ -1739,7 +2086,7 @@ impl App {
         let alias = h.alias.clone();
         match self.sessions.get(&alias) {
             Some(s) if s.state == State::Connected => {
-                let input = s.forwards.is_empty().then(String::new);
+                let input = s.forwards.is_empty().then(Input::default);
                 self.popup = Some(Popup::Forwards(Forwards { alias, selected: 0, input, error: None }));
             }
             _ => self.toast(format!("Connect to {alias} first (enter), then press f"), Tone::Info),
@@ -1771,9 +2118,9 @@ impl App {
         if s.state != State::Connected {
             return self.toast(format!("{alias} isn't connected"), Tone::Bad);
         }
-        let (id, path, tx, alias) = (s.id, s.control_path.clone(), self.tx.clone(), alias.to_string());
+        let (id, path, tx, dest) = (s.id, s.control_path.clone(), self.tx.clone(), s.dest.clone());
         tokio::spawn(async move {
-            let result = remote::forward(&alias, &path, &fwd, cancel).await.map_err(|e| format!("{e:#}"));
+            let result = remote::forward(&dest, &path, &fwd, cancel).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Forward { session: id, fwd, cancel, result });
         });
     }
@@ -1797,8 +2144,12 @@ impl App {
                         t.cancel.store(true, Ordering::Relaxed);
                     }
                 }
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('h') => {
-                    self.toast("Transfer continues in the background", Tone::Info)
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('h') => {}
+                // More than one running: t goes through them.
+                KeyCode::Char('t') => {
+                    let i = self.transfers.iter().position(|t| t.id == id).map_or(0, |i| i + 1);
+                    let next = self.transfers.get(i).or(self.transfers.first());
+                    self.popup = next.map(|t| Popup::Transfer(t.id));
                 }
                 _ => self.popup = Some(Popup::Transfer(id)),
             },
@@ -1807,8 +2158,12 @@ impl App {
                     self.onboarding =
                         Some(Onboarding { step: 0, setup: onboarding::Setup::detect(self.downloads_dir.clone()) });
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.popup = Some(Popup::Help(scroll.saturating_add(1))),
-                KeyCode::Up | KeyCode::Char('k') => self.popup = Some(Popup::Help(scroll.saturating_sub(1))),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.popup = Some(Popup::Help(Cell::new(scroll.get().saturating_add(1))))
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.popup = Some(Popup::Help(Cell::new(scroll.get().saturating_sub(1))))
+                }
                 _ => {}
             },
             Popup::Preview(mut p) => {
@@ -1819,7 +2174,11 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => p.scroll_by(-1),
                     KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => p.scroll_by(page - 1),
                     KeyCode::PageUp | KeyCode::Char('b') => p.scroll_by(1 - page),
-                    KeyCode::Home | KeyCode::Char('g') => p.scroll = 0,
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        p.shift = (p.shift + 8).min(p.widest.saturating_sub(p.cols.get()))
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => p.shift = p.shift.saturating_sub(8),
+                    KeyCode::Home | KeyCode::Char('g') => (p.scroll, p.shift) = (0, 0),
                     KeyCode::End | KeyCode::Char('G') => p.scroll = p.max_scroll(),
                     KeyCode::Char('d') => {
                         return self.ask_download(p.alias.clone(), p.path.clone(), &p.name, p.size, false);
@@ -1838,7 +2197,13 @@ impl App {
             Popup::Name(mut p) => {
                 match k.code {
                     KeyCode::Esc => return,
-                    KeyCode::Enter => match remote::check_name(&p.input) {
+                    KeyCode::Enter if p.op == NameOp::GoTo => {
+                        if !p.input.as_str().trim().is_empty() {
+                            return self.go_to(p);
+                        }
+                        p.error = Some("Type a path".into());
+                    }
+                    KeyCode::Enter => match remote::check_name(p.input.as_str()) {
                         Ok(name) if p.op == NameOp::Rename(name.to_string()) => return,
                         Ok(name) => {
                             let name = name.to_string();
@@ -1846,16 +2211,11 @@ impl App {
                         }
                         Err(e) => p.error = Some(e.into()),
                     },
-                    KeyCode::Backspace => {
-                        p.input.pop();
-                        p.error = None;
+                    _ => {
+                        if p.input.key(k, if p.op == NameOp::GoTo { 4096 } else { 255 }) {
+                            p.error = None;
+                        }
                     }
-                    KeyCode::Char('u') if ctrl => p.input.clear(),
-                    KeyCode::Char(c) if !ctrl && !c.is_control() && p.input.len() < 255 => {
-                        p.input.push(c);
-                        p.error = None;
-                    }
-                    _ => {}
                 }
                 self.popup = Some(Popup::Name(p));
             }
@@ -1876,7 +2236,7 @@ impl App {
                             p.input = None;
                             p.error = None;
                         }
-                        KeyCode::Enter => match Forward::parse(input) {
+                        KeyCode::Enter => match Forward::parse(input.as_str()) {
                             Ok(fwd) if list.iter().any(|f| f.port() == fwd.port()) => {
                                 p.error = Some(format!("localhost:{} is already forwarded", fwd.port()));
                             }
@@ -1890,16 +2250,11 @@ impl App {
                             }
                             Err(e) => p.error = Some(e),
                         },
-                        KeyCode::Backspace => {
-                            input.pop();
-                            p.error = None;
+                        _ => {
+                            if input.key(k, 128) {
+                                p.error = None;
+                            }
                         }
-                        KeyCode::Char('u') if ctrl => input.clear(),
-                        KeyCode::Char(c) if !ctrl && !c.is_control() && input.len() < 128 => {
-                            input.push(c);
-                            p.error = None;
-                        }
-                        _ => {}
                     }
                 } else {
                     let sel = list.get(p.selected).cloned();
@@ -1910,7 +2265,7 @@ impl App {
                             p.selected = (p.selected + 1).min(list.len().saturating_sub(1))
                         }
                         KeyCode::Char('n') | KeyCode::Char('a') => {
-                            p.input = Some(String::new());
+                            p.input = Some(Input::default());
                             p.error = None;
                         }
                         KeyCode::Char('x') | KeyCode::Char('D') | KeyCode::Delete => {
@@ -1968,14 +2323,9 @@ impl App {
                     KeyCode::Enter if f.focus == FORM_LABELS.len() - 1 => return self.save_form(f),
                     KeyCode::Enter | KeyCode::Tab | KeyCode::Down => f.focus = (f.focus + 1) % FORM_LABELS.len(),
                     KeyCode::BackTab | KeyCode::Up => f.focus = (f.focus + FORM_LABELS.len() - 1) % FORM_LABELS.len(),
-                    KeyCode::Backspace => {
-                        f.fields[f.focus].pop();
+                    _ => {
+                        f.fields[f.focus].key(k, 1024);
                     }
-                    KeyCode::Char('u') if ctrl => f.fields[f.focus].clear(),
-                    KeyCode::Char(c) if !ctrl && !c.is_control() && f.fields[f.focus].len() < 1024 => {
-                        f.fields[f.focus].push(c);
-                    }
-                    _ => {}
                 }
                 f.error = None;
                 self.popup = Some(Popup::HostForm(f));
@@ -1985,20 +2335,15 @@ impl App {
                     KeyCode::Esc => return,
                     KeyCode::Enter => return self.start_upload(p),
                     KeyCode::Tab => {
-                        let (completed, sugg) = complete(&p.input);
-                        p.input = completed;
+                        // Completion works on what's before the cursor.
+                        let (completed, sugg) = complete(p.input.split().0);
+                        p.input.set_before(&completed);
                         p.suggestions = sugg;
                     }
-                    KeyCode::Backspace => {
-                        p.input.pop();
-                        p.suggestions = complete(&p.input).1;
+                    _ => {
+                        p.input.key(k, 4096);
+                        p.suggestions = complete(p.input.as_str()).1;
                     }
-                    KeyCode::Char('u') if ctrl => p.input.clear(),
-                    KeyCode::Char(c) if !ctrl && !c.is_control() => {
-                        p.input.push(c);
-                        p.suggestions = complete(&p.input).1;
-                    }
-                    _ => {}
                 }
                 p.error = None;
                 self.popup = Some(Popup::Upload(p));
@@ -2058,7 +2403,7 @@ impl App {
     }
 
     fn start_upload(&mut self, mut p: PathInput) {
-        let path = expand_local(&p.input);
+        let path = expand_local(p.input.as_str());
         let md = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(_) => {
@@ -2093,7 +2438,8 @@ fn expand_local(input: &str) -> PathBuf {
         return dirs::home_dir().unwrap_or_default();
     }
     if let Some(rest) = t.strip_prefix("~/") {
-        return dirs::home_dir().unwrap_or_default().join(rest);
+        // `~//x` is still in the home folder; joining "/x" would leave it.
+        return dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches('/'));
     }
     PathBuf::from(t)
 }
@@ -2142,6 +2488,7 @@ pub async fn run(terminal: &mut DefaultTerminal, welcome: bool) -> anyhow::Resul
     let (tx, mut rx) = unbounded_channel();
     let mut app = App::new(tx, welcome);
     app.load_hosts();
+    app.poll_tailnet();
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -2192,6 +2539,111 @@ mod tests {
         assert_eq!(preview_lines("héllo".as_bytes()).unwrap(), vec!["héllo"]);
         assert!(preview_lines(b"\x7fELF\x02\x01\x00\x00").is_none());
         assert!(preview_lines(b"").unwrap().is_empty());
+    }
+
+    fn device(name: &str, online: bool, mine: bool) -> tailscale::Device {
+        tailscale::Device {
+            name: name.into(),
+            dns_name: format!("{name}.tail1234.ts.net"),
+            ips: vec!["100.64.0.9".parse().unwrap()],
+            online,
+            mine,
+            ..Default::default()
+        }
+    }
+
+    fn listed(app: &App) -> Vec<&str> {
+        app.visible_hosts().into_iter().map(|i| app.hosts[i].alias.as_str()).collect()
+    }
+
+    fn tailnet_app() -> App {
+        let mut app = App::new(unbounded_channel().0, false);
+        app.config = vec![Host { hostname: Some("192.168.1.2".into()), source: Some("/c".into()), ..Host::new("nas") }];
+        app.hosts_loaded = true;
+        app.on_msg(Msg::Tailnet(Some(tailscale::Status::On(tailscale::Tailnet {
+            name: "tail1234.ts.net".into(),
+            dns: true,
+            devices: vec![
+                device("attic-pi", false, true),
+                device("media", true, true),
+                device("pi", true, true),
+                device("sams-laptop", true, false),
+            ],
+        }))));
+        app
+    }
+
+    #[test]
+    fn tailnet_machines_list_themselves() {
+        let mut app = tailnet_app();
+        assert_eq!(listed(&app), ["nas", "media", "pi"]);
+        assert_eq!(app.hidden_hosts(), 2);
+        app.on_key(KeyCode::Char('.').into());
+        assert_eq!(listed(&app), ["nas", "media", "pi", "sams-laptop", "attic-pi"]);
+        app.on_key(KeyCode::Char('.').into());
+
+        // The machine you're on stays selected when others come and go.
+        app.on_key(KeyCode::Char('G').into());
+        assert_eq!(app.current_host().unwrap().alias, "pi");
+        app.on_msg(Msg::Tailnet(None));
+        assert_eq!(listed(&app).len(), 3, "no answer changes nothing");
+        app.on_msg(Msg::Tailnet(Some(tailscale::Status::On(tailscale::Tailnet {
+            dns: true,
+            devices: vec![device("attic-pi", true, true), device("pi", true, true)],
+            ..Default::default()
+        }))));
+        assert_eq!((listed(&app), app.selected), (vec!["nas", "attic-pi", "pi"], 2));
+        app.on_msg(Msg::Tailnet(Some(tailscale::Status::Off("off"))));
+        assert_eq!(listed(&app), ["nas"]);
+        assert_eq!(app.current_host().unwrap().alias, "nas");
+    }
+
+    #[test]
+    fn search_finds_hidden_machines_and_picks_the_best() {
+        let mut app = tailnet_app();
+        let mut press = |keys: &str| {
+            for c in keys.chars() {
+                app.on_key(KeyCode::Char(c).into());
+            }
+            (listed(&app).join(" "), app.current_host().map(|h| h.alias.clone()).unwrap_or_default())
+        };
+        // `pi` is in both names; the exact one wins.
+        assert_eq!(press("/pi"), ("pi attic-pi".into(), "pi".into()));
+        app.on_key(KeyCode::Esc.into());
+        for c in "/attic".chars() {
+            app.on_key(KeyCode::Char(c).into());
+        }
+        assert_eq!(app.current_host().unwrap().alias, "attic-pi");
+        // Leaving the search tucks it away again and lands next to it.
+        app.on_key(KeyCode::Esc.into());
+        assert_eq!(listed(&app), ["nas", "media", "pi"]);
+        assert!(app.current_host().is_some());
+    }
+
+    #[test]
+    fn saving_a_tailnet_machine_fills_the_form() {
+        let mut app = tailnet_app();
+        app.on_msg(Msg::DeviceResolved(Host {
+            user: Some("someone-else".into()),
+            port: Some(2222),
+            ..Host::new("pi.tail1234.ts.net")
+        }));
+        app.on_key(KeyCode::Char('G').into());
+        app.on_key(KeyCode::Char('e').into());
+        let Some(Popup::HostForm(f)) = &app.popup else { panic!("no form") };
+        let fields: Vec<_> = f.fields.iter().map(|f| f.as_str()).collect();
+        assert_eq!(fields, ["pi", "pi.tail1234.ts.net", "someone-else", "2222", ""]);
+        assert_eq!((f.focus, f.tailnet.as_deref()), (2, Some("pi")));
+        assert!(f.spec().validated().is_ok());
+    }
+
+    #[test]
+    fn home_paths_stay_in_the_home_folder() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_local("~"), home);
+        assert_eq!(expand_local("~/a.txt"), home.join("a.txt"));
+        assert_eq!(expand_local("~//a.txt"), home.join("a.txt"));
+        assert_eq!(expand_local("/etc/hosts"), PathBuf::from("/etc/hosts"));
     }
 
     #[test]

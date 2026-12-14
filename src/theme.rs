@@ -2,7 +2,7 @@
 //! (`Reset`) or one of its 16 ANSI slots, so drawer always matches the active
 //! terminal / Omarchy theme and follows it live when the theme changes.
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 /// Screen, pane and popup grounds: the terminal's own background.
 pub const OAK: Color = Color::Reset;
@@ -16,8 +16,12 @@ pub const IVORY: Color = Color::Reset;
 /// Secondary text: ANSI white (a step below the foreground in most themes).
 /// Also the readable text colour on ROW_SEL.
 pub const GRAIN: Color = Color::Indexed(7);
-/// Tertiary text, always italic: ANSI bright black. Never drawn on ROW_SEL.
-pub const FAINT: Color = Color::Indexed(8);
+/// Tertiary text and anything that can't be used right now: the foreground,
+/// dimmed by the terminal. Not ANSI bright black, which is too dark to read in
+/// many themes and is the background itself in Solarized Dark.
+pub fn faint() -> Style {
+    Style::new().fg(IVORY).add_modifier(Modifier::DIM)
+}
 
 /// Pane borders.
 pub const RULE: Color = Color::Indexed(8);

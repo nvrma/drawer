@@ -5,15 +5,18 @@
 //! Fingerprint prompts and password prompts appear in the shell pane and go
 //! straight from the keyboard to `ssh`; drawer never parses or stores them.
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use russh_sftp::client::SftpSession;
 
+use crate::input::Input;
 use crate::remote::{Entry, Forward};
 
 pub const SCROLLBACK: usize = 5000;
@@ -65,6 +68,9 @@ pub struct Files {
     pub cwd: String,
     pub entries: Vec<Entry>,
     pub selected: usize,
+    /// First row on screen, kept between frames so the list only moves when
+    /// the selection would leave it.
+    pub scroll: Cell<usize>,
     pub show_hidden: bool,
     pub loading: bool,
     pub error: Option<String>,
@@ -73,7 +79,7 @@ pub struct Files {
     /// Name to select once the next listing arrives (after rename, new folder).
     pub pending_select: Option<String>,
     /// Narrow the list to names containing this (case-insensitive).
-    pub filter: String,
+    pub filter: Input,
     /// Typing goes into `filter`.
     pub filtering: bool,
     pub sort: Sort,
@@ -81,7 +87,7 @@ pub struct Files {
 
 impl Files {
     pub fn visible(&self) -> Vec<&Entry> {
-        let q = self.filter.to_lowercase();
+        let q = self.filter.as_str().to_lowercase();
         self.entries
             .iter()
             .filter(|e| self.show_hidden || !e.name.starts_with('.'))
@@ -122,6 +128,9 @@ impl Files {
 pub struct Session {
     pub id: u64,
     pub alias: String,
+    /// What `ssh` was told to connect to: the alias, or a tailnet name.
+    pub dest: String,
+    pub started: Instant,
     pub parser: Arc<Mutex<vt100::Parser>>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -163,6 +172,7 @@ impl Session {
     pub fn spawn(
         id: u64,
         alias: &str,
+        dest: &str,
         rows: u16,
         cols: u16,
         socket_dir: &Path,
@@ -182,7 +192,7 @@ impl Session {
         cmd.args(crate::hosts::base_args());
         cmd.args(["-o", "ControlMaster=yes", "-o"]);
         cmd.arg(format!("ControlPath={}", control_path.display()));
-        cmd.args(["-o", "ControlPersist=no", "--", alias]);
+        cmd.args(["-o", "ControlPersist=no", "--", dest]);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         if let Some(home) = dirs::home_dir() {
@@ -214,6 +224,8 @@ impl Session {
         Ok(Self {
             id,
             alias: alias.to_string(),
+            dest: dest.to_string(),
+            started: Instant::now(),
             parser,
             writer,
             master: pair.master,
@@ -271,6 +283,11 @@ impl Session {
     pub fn scroll_by(&mut self, delta: isize) {
         let cur = self.scrollback();
         self.set_scroll(cur.saturating_add_signed(delta));
+    }
+
+    /// Nothing has been printed yet.
+    pub fn is_blank(&self) -> bool {
+        self.parser.lock().map(|p| p.screen().contents().trim().is_empty()).unwrap_or(false)
     }
 
     pub fn half_page(&self) -> isize {

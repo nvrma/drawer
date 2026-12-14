@@ -44,16 +44,48 @@ pub fn parent(path: &str) -> String {
     }
 }
 
+/// A typed path as an absolute one: `~` is the remote home, anything else that
+/// isn't absolute starts from `cwd`. `.` and `..` are worked out here.
+pub fn absolute(input: &str, cwd: &str, home: &str) -> String {
+    let t = input.trim();
+    let full = match t.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ if t.starts_with('/') => t.to_string(),
+        _ => join(cwd, t),
+    };
+    let mut parts = Vec::new();
+    for p in full.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// The folder to show for a path, and the entry to select when the path is a
+/// file.
+pub async fn locate(sftp: &SftpSession, path: &str) -> Result<(String, Option<String>), String> {
+    let md = sftp.metadata(path.to_string()).await.map_err(|e| e.to_string())?;
+    if md.file_type().is_dir() {
+        return Ok((path.to_string(), None));
+    }
+    Ok((parent(path), path.rsplit('/').next().map(str::to_string)))
+}
+
 /// Open an SFTP subsystem through the control socket. `BatchMode` guarantees
 /// this never prompts: if the master is gone it fails instead of asking.
-pub async fn connect(alias: &str, control_path: &Path) -> Result<(Arc<SftpSession>, String)> {
+pub async fn connect(dest: &str, control_path: &Path) -> Result<(Arc<SftpSession>, String)> {
     let mut child = tokio::process::Command::new("ssh")
         .args(crate::hosts::base_args())
         .arg("-o")
         .arg("ControlMaster=no")
         .arg("-o")
         .arg(format!("ControlPath={}", control_path.display()))
-        .args(["-o", "BatchMode=yes", "-T", "-s", "--", alias, "sftp"])
+        .args(["-o", "BatchMode=yes", "-T", "-s", "--", dest, "sftp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -328,7 +360,7 @@ fn port_free(port: u16) -> Result<()> {
 
 /// Add (`cancel == false`) or remove a forward on the session's existing
 /// connection with `ssh -O forward|cancel`. No new login.
-pub async fn forward(alias: &str, control_path: &Path, fwd: &Forward, cancel: bool) -> Result<()> {
+pub async fn forward(dest: &str, control_path: &Path, fwd: &Forward, cancel: bool) -> Result<()> {
     // Check the local port first: if ssh's own bind fails, the master prints
     // the error into the shell pane.
     if !cancel {
@@ -343,7 +375,7 @@ pub async fn forward(alias: &str, control_path: &Path, fwd: &Forward, cancel: bo
         .arg(format!("ControlPath={}", control_path.display()))
         .args(["-o", "BatchMode=yes", "-O", if cancel { "cancel" } else { "forward" }])
         .args([flag, spec])
-        .args(["--", alias])
+        .args(["--", dest])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -381,7 +413,7 @@ pub fn valid_pubkey(line: &str) -> bool {
 
 /// Append `pubkey` to the remote authorized_keys over the existing control
 /// connection (no new login). Returns true if added, false if already there.
-pub async fn install_key(alias: &str, control_path: &Path, pubkey: &str) -> Result<bool> {
+pub async fn install_key(dest: &str, control_path: &Path, pubkey: &str) -> Result<bool> {
     if !valid_pubkey(pubkey) {
         anyhow::bail!("that doesn't look like an SSH public key");
     }
@@ -391,7 +423,7 @@ pub async fn install_key(alias: &str, control_path: &Path, pubkey: &str) -> Resu
         .arg("ControlMaster=no")
         .arg("-o")
         .arg(format!("ControlPath={}", control_path.display()))
-        .args(["-o", "BatchMode=yes", "-T", "--", alias, INSTALL_KEY_SCRIPT])
+        .args(["-o", "BatchMode=yes", "-T", "--", dest, INSTALL_KEY_SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -427,6 +459,18 @@ mod tests {
         assert_eq!(parent("/home"), "/");
         assert_eq!(parent("/"), "/");
         assert_eq!(parent("/a/b/"), "/a");
+    }
+
+    #[test]
+    fn typed_paths() {
+        let abs = |p| absolute(p, "/srv/media", "/home/nv");
+        assert_eq!(abs("/etc/nginx/"), "/etc/nginx");
+        assert_eq!(abs("shows"), "/srv/media/shows");
+        assert_eq!(abs(" ../backups "), "/srv/backups");
+        assert_eq!(abs("~"), "/home/nv");
+        assert_eq!(abs("~/docker/./x"), "/home/nv/docker/x");
+        assert_eq!(abs("~other"), "/srv/media/~other");
+        assert_eq!(abs("/../.."), "/");
     }
 
     #[test]

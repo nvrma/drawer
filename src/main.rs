@@ -3,11 +3,13 @@ mod clipboard;
 mod configedit;
 mod download;
 mod hosts;
+mod input;
 mod keys;
 mod mouse;
 mod onboarding;
 mod remote;
 mod session;
+mod tailscale;
 mod theme;
 mod transfer;
 mod ui;
@@ -26,11 +28,13 @@ USAGE:
 Machines are the Host entries in ~/.ssh/config (Include is followed).
 Connections use your system OpenSSH client, so known_hosts checking,
 keys, ssh-agent and ProxyJump all work as they do with `ssh`.
+If this computer is on Tailscale, the machines on your tailnet are listed too.
 
 ENVIRONMENT:
     DRAWER_CONFIG=<file>   use another ssh config (like ssh -F)
     DRAWER_NO_ICONS=1      plain symbols instead of Nerd Font icons
     DRAWER_NO_MOUSE=1      leave the mouse to your terminal
+    DRAWER_NO_TAILSCALE=1  don't list machines from Tailscale
 
 Press ? inside the app for keys.
 ";

@@ -11,9 +11,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 
+use crate::app::{App, Hit};
 use crate::download;
 use crate::hosts::Host;
+use crate::tailscale::Status;
 use crate::theme::*;
+use crate::ui::hint_key;
 
 pub const STEPS: usize = 3;
 
@@ -140,7 +143,7 @@ fn dots(step: usize) -> Line<'static> {
         if i > 0 {
             v.push(Span::raw(" "));
         }
-        v.push(if i == step { Span::styled("●", st(BRASS)) } else { Span::styled("○", st(FAINT)) });
+        v.push(if i == step { Span::styled("●", st(BRASS)) } else { Span::styled("○", faint()) });
     }
     Line::from(v)
 }
@@ -162,8 +165,9 @@ fn check(ok: bool, text: Vec<Span<'static>>) -> Line<'static> {
     Line::from(v)
 }
 
-pub fn draw(f: &mut Frame, ob: &Onboarding, hosts: &[Host]) {
-    let area = f.area();
+pub fn draw(f: &mut Frame, app: &App, ob: &Onboarding) {
+    let (area, hosts) = (f.area(), &app.hosts);
+    app.hit(area, Hit::Card);
     f.render_widget(Clear, area);
     f.render_widget(Block::new().style(Style::new().bg(OAK).fg(IVORY)), area);
     let w = 76u16.min(area.width.saturating_sub(2));
@@ -193,7 +197,7 @@ pub fn draw(f: &mut Frame, ob: &Onboarding, hosts: &[Host]) {
 
     match ob.step {
         0 => welcome(buf, inner, hosts),
-        1 => setup(buf, inner, &ob.setup, hosts),
+        1 => setup(buf, inner, &ob.setup, app),
         _ => how(buf, inner),
     }
 
@@ -202,19 +206,24 @@ pub fn draw(f: &mut Frame, ob: &Onboarding, hosts: &[Host]) {
     put(buf, inner.x, fy, dots(ob.step), card);
     let mut keys = Vec::new();
     if ob.step > 0 {
-        keys.extend(key("←", "back"));
-        keys.push(Span::raw("   "));
+        keys.push(("←", "back"));
     }
     if ob.step + 1 < STEPS {
-        keys.extend(key("→", "next"));
-        keys.push(Span::raw("   "));
-        keys.extend(key("esc", "skip"));
+        keys.extend([("→", "next"), ("esc", "skip")]);
     } else {
-        keys.extend(key("enter", "start"));
+        keys.push(("enter", "start"));
     }
-    let line = Line::from(keys);
-    let lw = line.width() as u16;
-    put(buf, inner.right().saturating_sub(lw), fy, line, card);
+    let mut x = inner.right();
+    for (k, label) in keys.into_iter().rev() {
+        let line = Line::from(key(k, label));
+        let w = line.width() as u16;
+        x = x.saturating_sub(w);
+        put(buf, x, fy, line, card);
+        if let Some(k) = hint_key(k) {
+            app.hit(Rect::new(x, fy, w, 1), Hit::Key(k));
+        }
+        x = x.saturating_sub(3);
+    }
 }
 
 fn welcome(buf: &mut Buffer, r: Rect, hosts: &[Host]) {
@@ -239,8 +248,9 @@ fn welcome(buf: &mut Buffer, r: Rect, hosts: &[Host]) {
     }
 }
 
-fn setup(buf: &mut Buffer, r: Rect, s: &Setup, hosts: &[Host]) {
-    let mut y = r.y + 1;
+fn setup(buf: &mut Buffer, r: Rect, s: &Setup, app: &App) {
+    let hosts: Vec<&Host> = app.hosts.iter().filter(|h| !h.is_tailnet()).collect();
+    let mut y = r.y;
     let ssh = match &s.ssh_version {
         Some(v) => check(
             true,
@@ -314,6 +324,30 @@ fn setup(buf: &mut Buffer, r: Rect, s: &Setup, hosts: &[Host]) {
         y += 2;
     }
 
+    let tailnet = match &app.tailnet {
+        Status::Absent => None,
+        Status::Off(why) => Some(check(
+            false,
+            vec![
+                Span::styled("Tailscale ", st(IVORY)),
+                Span::styled(format!("is {why}; connect it any time"), st(GRAIN)),
+            ],
+        )),
+        Status::On(_) => {
+            let n = app.visible_hosts().into_iter().filter(|&i| app.hosts[i].is_tailnet()).count();
+            let more = match n {
+                0 => "is on, with nothing to add right now".into(),
+                1 => "adds 1 more machine, no setup needed".into(),
+                n => format!("adds {n} more machines, no setup needed"),
+            };
+            Some(check(true, vec![Span::styled("Tailscale ", st(IVORY)), Span::styled(more, st(GRAIN))]))
+        }
+    };
+    if let Some(line) = tailnet {
+        put(buf, r.x, y, line, r);
+        y += 2;
+    }
+
     match &s.pubkey {
         Some(p) => {
             put(
@@ -366,7 +400,7 @@ fn setup(buf: &mut Buffer, r: Rect, s: &Setup, hosts: &[Host]) {
         y,
         Line::styled(
             "Host keys are checked by OpenSSH. Passwords never touch drawer.",
-            st(FAINT).add_modifier(Modifier::ITALIC),
+            faint().add_modifier(Modifier::ITALIC),
         ),
         r,
     );
@@ -394,7 +428,7 @@ fn how(buf: &mut Buffer, r: Rect) {
                 continue;
             }
             let line = if k.is_empty() {
-                Line::styled(l.to_string(), st(FAINT).add_modifier(Modifier::ITALIC))
+                Line::styled(l.to_string(), faint().add_modifier(Modifier::ITALIC))
             } else {
                 Line::from(vec![
                     Span::styled(format!("{k:<5}"), st(BRASS).add_modifier(Modifier::BOLD)),
@@ -427,7 +461,7 @@ fn how(buf: &mut Buffer, r: Rect) {
         ty + 2,
         Line::styled(
             "Keys in the shell go to the machine; alt+1 or a click gets you out.",
-            st(FAINT).add_modifier(Modifier::ITALIC),
+            faint().add_modifier(Modifier::ITALIC),
         ),
         r,
     );

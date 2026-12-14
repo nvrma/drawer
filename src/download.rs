@@ -85,7 +85,7 @@ pub fn tilde(p: &Path) -> String {
     if let Some(home) = dirs::home_dir()
         && let Ok(rest) = p.strip_prefix(&home)
     {
-        return format!("~/{}", rest.display());
+        return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
     }
     p.display().to_string()
 }
@@ -93,6 +93,14 @@ pub fn tilde(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortens_the_home_folder() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(tilde(&home), "~");
+        assert_eq!(tilde(&home.join("a/b")), "~/a/b");
+        assert_eq!(tilde(Path::new("/etc")), "/etc");
+    }
 
     #[test]
     fn sanitizes_hostile_names() {

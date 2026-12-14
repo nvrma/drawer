@@ -161,13 +161,30 @@ fn render_block(spec: &HostSpec) -> Vec<String> {
     out
 }
 
-/// Append a new block. Fails if the alias already exists in this file.
+/// Where the first block that applies to every host starts (`Host *`, `Match
+/// all`), with the comments right above it.
+fn catch_all(lines: &[String]) -> Option<usize> {
+    let mut at = lines.iter().position(|l| match split_kv(l) {
+        Some((k, v)) if k == "host" => words(v).iter().any(|w| w == "*"),
+        Some((k, v)) if k == "match" => v.eq_ignore_ascii_case("all"),
+        _ => false,
+    })?;
+    while at > 0 && lines[at - 1].trim_start().starts_with('#') {
+        at -= 1;
+    }
+    Some(at)
+}
+
+/// Add a new block: at the end, or before a `Host *` block. ssh keeps the
+/// first value it finds, so anything set there would win over a block below it.
+/// Fails if the alias already exists in this file.
 pub fn add_to(text: &str, spec: &HostSpec) -> Result<String> {
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
     if find_block(&lines, &spec.alias).is_some() {
         bail!("A machine named {} already exists", spec.alias);
     }
     let mut out = lines;
+    let rest = catch_all(&out).map(|i| out.split_off(i)).unwrap_or_default();
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
     }
@@ -175,6 +192,10 @@ pub fn add_to(text: &str, spec: &HostSpec) -> Result<String> {
         out.push(String::new());
     }
     out.extend(render_block(spec));
+    if !rest.is_empty() {
+        out.push(String::new());
+        out.extend(rest);
+    }
     Ok(out.join("\n") + "\n")
 }
 
@@ -409,6 +430,16 @@ Host *.lan
         assert!(out.ends_with("User nv\n\nHost proxmox\n    HostName 192.168.1.11\n    User root\n    Port 22\n"));
         assert!(add_to(SAMPLE, &spec("pi", "x")).is_err());
         assert_eq!(add_to("", &spec("a", "b")).unwrap(), "Host a\n    HostName b\n");
+    }
+
+    #[test]
+    fn adds_above_a_catch_all() {
+        let defaults = "# defaults\nHost *\n    User nv\n";
+        let out = add_to(&format!("Host pi\n    HostName x\n\n{defaults}"), &spec("pve", "y")).unwrap();
+        assert_eq!(out, format!("Host pi\n    HostName x\n\nHost pve\n    HostName y\n\n{defaults}"));
+        assert_eq!(add_to(defaults, &spec("a", "b")).unwrap(), format!("Host a\n    HostName b\n\n{defaults}"));
+        let matched = "Match all\n    User nv\n";
+        assert_eq!(add_to(matched, &spec("a", "b")).unwrap(), format!("Host a\n    HostName b\n\n{matched}"));
     }
 
     #[test]

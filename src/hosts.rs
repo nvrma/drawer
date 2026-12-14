@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::tailscale::Device;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Host {
     pub alias: String,
@@ -12,11 +14,31 @@ pub struct Host {
     pub port: Option<u16>,
     /// The config file whose `Host` line defines this alias.
     pub source: Option<PathBuf>,
+    /// What to hand `ssh`, for machines that aren't in the config. Config
+    /// machines are reached by their alias.
+    pub dest: Option<String>,
+    /// This machine on the tailnet, if that's where it is.
+    pub device: Option<Device>,
 }
 
 impl Host {
     pub fn new(alias: impl Into<String>) -> Self {
         Self { alias: alias.into(), ..Default::default() }
+    }
+
+    /// The destination argument for `ssh`.
+    pub fn dest(&self) -> &str {
+        self.dest.as_deref().unwrap_or(&self.alias)
+    }
+
+    /// Listed because it's on the tailnet, not because it's in the config.
+    pub fn is_tailnet(&self) -> bool {
+        self.source.is_none() && self.dest.is_some()
+    }
+
+    /// On the tailnet, but not reachable right now.
+    pub fn offline(&self) -> bool {
+        self.device.as_ref().is_some_and(|d| !d.online)
     }
 
     /// `user@host:port`, omitting what is unknown or default.
@@ -229,7 +251,7 @@ mod tests {
             hostname: Some("10.0.0.2".into()),
             user: Some("nv".into()),
             port: Some(2222),
-            source: None,
+            ..Default::default()
         };
         assert_eq!(h.address(), "nv@10.0.0.2:2222");
         let h = Host { port: Some(22), ..h };

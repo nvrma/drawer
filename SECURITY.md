@@ -21,6 +21,7 @@ These are in scope:
 - Anything that lets a remote machine write outside the folder you chose.
 - Anything that lets it overwrite local files, run code on your computer, or tamper with your terminal.
 - Anything that lets machine edits inject ssh options or corrupt your config.
+- Anything that lets a name on your tailnet inject ssh options or pass for a machine in your ssh config.
 - Anything that leaks secrets.
 
 Bugs in OpenSSH itself should go to the OpenSSH project.
