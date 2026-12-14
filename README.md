@@ -8,13 +8,13 @@
 [![Release](https://img.shields.io/github/v/release/nvrma/drawer?sort=semver)](https://github.com/nvrma/drawer/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[**Website & docs**](https://nakulv.com/drawer/) · [Releases](https://github.com/nvrma/drawer/releases) · [Changelog](CHANGELOG.md)
+[**Website & docs**](https://nakulv.com/drawer/) · [Releases](https://github.com/nvrma/drawer/releases) · [Release notes](https://nakulv.com/drawer/releases/)
 
-<img src="docs/screenshot.png" alt="drawer: machines on the left, a live shell in the middle, the machine's files on the right" width="900">
+<img src="docs/screenshot.png" alt="drawer: machines from the ssh config and Tailscale on the left, a live shell in the middle, the machine's files on the right" width="900">
 
 </div>
 
-drawer is a fast terminal app for the machines you SSH into every day: homelab boxes, Raspberry Pis, a NAS, a VPS. It's built for the keyboard and works with the mouse too. Pick a machine on the left and you get a real shell in the middle and that machine's files on the right. Press `d` to download a file or folder, `u` to upload one, `p` to preview one, and `f` to forward a port. There's nothing to sign up for and no separate vault: your machines come straight from `~/.ssh/config`.
+drawer is a fast terminal app for the machines you SSH into every day: homelab boxes, Raspberry Pis, a NAS, a VPS. It's built for the keyboard and works with the mouse too. Pick a machine on the left and you get a real shell in the middle and that machine's files on the right. Press `d` to download a file or folder, `u` to upload one, `p` to preview one, and `f` to forward a port. There's nothing to sign up for and no separate vault: your machines come straight from `~/.ssh/config`, and from [Tailscale](https://tailscale.com) if you use it.
 
 ## Install
 
@@ -53,6 +53,7 @@ drawer needs the OpenSSH client (`ssh`), which almost every Linux and macOS syst
 ## Features
 
 - **Three panes, one screen:** machines, a full interactive shell (colours, `vim`, `htop`, everything), and a file browser for the same machine.
+- **Tailscale built in:** if this computer is on a tailnet, its machines show up by themselves, with who's online. There's nothing to set up, and nothing is added to your ssh config unless you save it.
 - **One login per machine:** the file browser and port forwards reuse the shell's connection, so you type your password (or use your key) once.
 - **Mouse and keyboard:** click to focus and pick, double-click to connect or open, scroll anything with the wheel, and drag in the shell to copy text. Every key hint can be clicked. Everything still works from the keyboard alone.
 - **Scrollback that works:** scroll the shell with the wheel or `Alt+PgUp`, even in terminals that keep `Shift+PgUp` for themselves. `Alt+z` zooms the shell to the full window.
@@ -81,7 +82,7 @@ drawer needs the OpenSSH client (`ssh`), which almost every Linux and macOS syst
 ## Getting started
 
 1. Run `drawer`. The first launch shows a short welcome tour.
-2. Your machines from `~/.ssh/config` are listed on the left. If you have none yet, press `a` to add one.
+2. Your machines from `~/.ssh/config` are listed on the left. Machines on your tailnet follow under `tailscale`. If you have none yet, press `a` to add one.
 3. Select a machine and press `Enter`. If ssh asks to confirm a new host's fingerprint or for a password, answer in the middle pane, just like plain `ssh`.
 4. Press `Alt+3` (or click the files pane) to browse with `Enter` and `h`. Press `p` to preview a file and `d` to download it into `~/Downloads`.
 5. Need a machine's web UI? Select the machine, press `f`, type its port (say `8006`) and open `localhost:8006` in your browser.
@@ -92,18 +93,24 @@ drawer needs the OpenSSH client (`ssh`), which almost every Linux and macOS syst
 |---|---|---|
 | anywhere | `Alt+1` `Alt+2` `Alt+3` | focus machines, shell, files |
 | anywhere | `Alt+z` | zoom the shell to the whole window (again to go back) |
+| anywhere | `` Alt+` `` | next machine with an open session |
 | anywhere | `Alt+q` | quit |
 | outside the shell | `Tab`, `?` | next pane, all keys |
+| outside the shell | `t` | show a running transfer again |
 | machines | `Enter`, `j` `k` | connect or switch, move |
 | machines | `a` `e` `D` | add, edit, delete a machine |
-| machines | `/` | search |
+| machines | `e` on a Tailscale machine | save it to your ssh config |
+| machines | `.` | show or hide offline Tailscale machines and other people's |
+| machines | `/` | search (hidden machines too) |
+| machines | `y` | copy the machine's ssh command |
 | machines | `f` | forward a port through the machine |
 | machines | `K` | copy your SSH key to the machine |
 | machines | `x`, `r` | close the session, reload config |
 | shell | `Alt+PgUp` `Alt+PgDn` | scroll back (`Shift+PgUp` works too where your terminal allows) |
 | shell, scrolled back | `↑` `↓` `PgUp` `PgDn`, `Esc` | move through history, back to live |
 | files | `Enter` `h` `~` | open folder or preview file, go up, go home |
-| files | `p` | preview a text file |
+| files | `:` | go to a path |
+| files | `p` | preview a text file (`←` `→` for long lines) |
 | files | `d` then `y` | download file or folder |
 | files | `u` | upload a file or folder |
 | files | `/`, `s` | filter, sort (name, newest, largest) |
@@ -112,6 +119,8 @@ drawer needs the OpenSSH client (`ssh`), which almost every Linux and macOS syst
 | files | `.`, `r` | show hidden files, refresh |
 
 In the shell every key goes to the remote machine except the `Alt` shortcuts.
+
+Text fields have a cursor: `←` `→`, `Home` `End`, `Ctrl+a` `Ctrl+e`, `Ctrl+w` and `Ctrl+u` work as in your shell.
 
 ### Mouse
 
@@ -125,6 +134,24 @@ In the shell every key goes to the remote machine except the `Alt` shortcuts.
 | shell | `Shift`+drag | your terminal's own selection |
 
 When a program in the shell uses the mouse (`htop`, `vim` with `mouse=a`, `tmux`), it gets your clicks and wheel instead; hold `Shift` to select text anyway. In full-screen programs that don't use the mouse, such as `less` and `man`, the wheel scrolls the program, as it would in your terminal. Copying uses your terminal's clipboard support (OSC 52) and, on your own computer, `wl-copy`, `xclip`, `xsel` or `pbcopy` if one is installed. To turn the mouse off and leave it to your terminal, set `DRAWER_NO_MOUSE=1`.
+
+## Tailscale
+
+If the Tailscale client is installed and connected, drawer lists your tailnet's machines below the ones from your ssh config and checks again every 10 seconds. Pick one and press `Enter`, as with any other machine.
+
+- **What's listed:** your own machines, tagged servers and machines shared with you. Offline ones and other people's are tucked away; `.` shows them, and search finds them. Phones, tablets and Apple TVs, which have no ssh server, are left out.
+- **No duplicates:** a machine that's already in your ssh config keeps its own entry, and shows when Tailscale says it's offline. If the name is taken by an entry that points somewhere else, such as the same box on your home network, the Tailscale one is listed as `name-ts`.
+- **Logging in:** drawer connects with your own `ssh`, so your config applies. To set the user for every Tailscale machine, add this to `~/.ssh/config`:
+
+  ```
+  Host *.ts.net
+      User admin
+  ```
+
+- **Saving one:** press `e` to add a machine to your ssh config with its own user, port or key. Until you do, drawer writes nothing.
+- **Turning it off:** set `DRAWER_NO_TAILSCALE=1`.
+
+A machine has to accept ssh, either from its own ssh server or from [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh). Without MagicDNS on this computer, drawer uses Tailscale addresses instead of names, so use `Host 100.*` in the example above.
 
 ## Security
 
@@ -145,6 +172,7 @@ drawer is built so it never has to be trusted with your secrets.
   - Nothing is written if the file changed on disk in the meantime.
 - **Safe key install:** `K` sends only your *public* key, over stdin to a fixed remote script, and skips it if it's already there.
 - **Private port forwards:** forwards are added to the existing connection with `ssh -O forward` and always listen on `127.0.0.1`, so other computers on your network can't use them. The target host and ports are strictly validated.
+- **Tailscale is only read.** drawer runs `tailscale status --json` and nothing else, so it can't change your tailnet. Host keys are still checked, and names from the tailnet must pass a strict check before they reach `ssh`.
 - **Careful file actions:** delete asks first and only a literal `y` confirms (never `Enter`). Folders are deleted without following links inside them. Rename and new folder never replace something that already exists. `c` types the `cd` command into the shell but never presses Enter for you.
 - **The remote can't take over your terminal.** Shell output goes through a terminal emulator inside drawer, and file names are shown with control characters replaced.
 
@@ -152,13 +180,14 @@ Found a security problem? Please see [SECURITY.md](SECURITY.md).
 
 ## Configuration
 
-drawer has no config file of its own. It reads `~/.ssh/config`, including every file pulled in with `Include`.
+drawer has no config file of its own. It reads `~/.ssh/config`, including every file pulled in with `Include`, and asks Tailscale for the rest.
 
 | Variable | Effect |
 |---|---|
 | `DRAWER_CONFIG=/path/to/config` | use another ssh config file (like `ssh -F`) |
 | `DRAWER_NO_ICONS=1` | plain symbols instead of Nerd Font icons |
 | `DRAWER_NO_MOUSE=1` | don't use the mouse; leave it to your terminal |
+| `DRAWER_NO_TAILSCALE=1` | don't list machines from Tailscale |
 
 Run `drawer --welcome` to see the welcome tour again, or `drawer --help` for all options.
 
@@ -171,7 +200,7 @@ curl -fsSL https://nakulv.com/drawer/install.sh | sh
 drawer --version
 ```
 
-To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.2.0`. If you installed with Cargo, run `cargo install --locked --force --git https://github.com/nvrma/drawer`. Quit drawer before updating; open sessions close when it quits. See the [changelog](CHANGELOG.md) for what's new.
+To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.3.0`. If you installed with Cargo, run `cargo install --locked --force --git https://github.com/nvrma/drawer`. Quit drawer before updating; open sessions close when it quits. See the [release notes](https://nakulv.com/drawer/releases/) for what's new.
 
 ## FAQ
 
@@ -179,7 +208,9 @@ To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.2.0`. If 
 
 **How do I select text the way my terminal normally does?** Hold `Shift` while you drag, or set `DRAWER_NO_MOUSE=1`. Dragging inside the shell pane without `Shift` already copies the text for you.
 
-**Where do new machines get saved?** In the config file that already holds most of your machines; the form shows the exact path before you save. With an empty config, they go to `~/.ssh/config.d/drawer.conf` if your config includes that folder, otherwise `~/.ssh/config`.
+**Where do new machines get saved?** In the config file that already holds most of your machines; the form shows the exact path before you save. With an empty config, they go to `~/.ssh/config.d/drawer.conf` if your config includes that folder, otherwise `~/.ssh/config`. A `Host *` block at the end stays at the end.
+
+**A Tailscale machine is missing.** Press `.` to show offline machines and other people's. If it's still missing, check that it's in the output of `tailscale status` on this computer.
 
 **Does it work on Windows?** Not yet. drawer targets Linux and macOS; it may work under WSL.
 

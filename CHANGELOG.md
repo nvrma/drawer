@@ -2,6 +2,38 @@
 
 All notable changes to drawer are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- **Tailscale.** If this computer is on a tailnet, its machines are listed by themselves under your ssh config's, and the list follows along as they come and go.
+  - Machines already in your ssh config aren't listed twice; they show when they're offline.
+  - Offline machines and other people's are tucked away. `.` shows them, and search finds them.
+  - `e` saves a Tailscale machine to your ssh config. Nothing is written until you do.
+  - Set `DRAWER_NO_TAILSCALE=1` to turn it off.
+- **Before you connect,** the shell pane shows where the machine is and what you can do. While connecting, it shows how long it has taken, and `Ctrl+c` gives up.
+- `` Alt+` `` goes to the next machine with an open session.
+- `:` in the files pane goes straight to a path.
+- `t` brings back a transfer you hid. Clicking it in the footer works too.
+- `y` on a machine copies its ssh command.
+- `←` and `→` scroll long lines in a preview.
+- Text fields have a cursor you can move, with the usual shell shortcuts. Rename starts before the file extension.
+- Long lists show where you are with a mark on the pane's edge.
+- The welcome tour can be clicked through.
+
+### Fixed
+- **A crash that closed every session:** pressing `a` or `e` in a 60×14 window. The form now has a compact layout for short windows.
+- **Double-clicking in a scrolled list opened the wrong file,** because the list moved after the first click. Lists now move only when the selection would leave the screen.
+- **Upload started in `/` instead of your home folder,** so paths typed after `~/` weren't found.
+- New machines are added above a `Host *` block, not below it, where its settings would have won over the new machine's.
+- Addresses, dates and other quiet text are readable in themes with a very dark bright black, such as Solarized Dark.
+- Uploads in the footer show `↑`, not `↓`.
+- The keys card no longer scrolls past its end.
+
+### Changed
+- Searching machines selects the best match, so `Enter` connects right away.
+- The footer shows only keys that do something right now, and always keeps `? help`.
+- Quitting or closing a session says so if a transfer would be stopped.
+
 ## [0.2.0] - 2026-11-20
 
 ### Fixed
@@ -41,5 +73,6 @@ First release.
 - Uses the terminal's own colour palette, so it follows your theme.
 - One-line installer with checksum verification and prebuilt binaries for Linux and macOS (x86_64 and ARM64).
 
+[0.3.0]: https://github.com/nvrma/drawer/releases/tag/v0.3.0
 [0.2.0]: https://github.com/nvrma/drawer/releases/tag/v0.2.0
 [0.1.0]: https://github.com/nvrma/drawer/releases/tag/v0.1.0
