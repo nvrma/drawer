@@ -141,7 +141,7 @@ If the Tailscale client is installed and connected, drawer lists your tailnet's 
 
 - **What's listed:** your own machines, tagged servers and machines shared with you. Offline ones and other people's are tucked away; `.` shows them, and search finds them. Phones, tablets and Apple TVs, which have no ssh server, are left out.
 - **No duplicates:** a machine that's already in your ssh config keeps its own entry, and shows when Tailscale says it's offline. If the name is taken by an entry that points somewhere else, such as the same box on your home network, the Tailscale one is listed as `name-ts`.
-- **Logging in:** drawer connects with your own `ssh`, so your config applies. To set the user for every Tailscale machine, add this to `~/.ssh/config`:
+- **Logging in:** drawer connects with your own `ssh`, so your config applies. If it doesn't name an account for the machine, drawer asks for your user name on it the first time you connect, and keeps it until you quit. Press `e` to save it for good, or set the user for every Tailscale machine in `~/.ssh/config`:
 
   ```
   Host *.ts.net
@@ -200,7 +200,7 @@ curl -fsSL https://nakulv.com/drawer/install.sh | sh
 drawer --version
 ```
 
-To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.3.0`. If you installed with Cargo, run `cargo install --locked --force --git https://github.com/nvrma/drawer`. Quit drawer before updating; open sessions close when it quits. See the [release notes](https://nakulv.com/drawer/releases/) for what's new.
+To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.3.1`. If you installed with Cargo, run `cargo install --locked --force --git https://github.com/nvrma/drawer`. Quit drawer before updating; open sessions close when it quits. See the [release notes](https://nakulv.com/drawer/releases/) for what's new.
 
 ## FAQ
 
@@ -209,6 +209,8 @@ To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.3.0`. If 
 **How do I select text the way my terminal normally does?** Hold `Shift` while you drag, or set `DRAWER_NO_MOUSE=1`. Dragging inside the shell pane without `Shift` already copies the text for you.
 
 **Where do new machines get saved?** In the config file that already holds most of your machines; the form shows the exact path before you save. With an empty config, they go to `~/.ssh/config.d/drawer.conf` if your config includes that folder, otherwise `~/.ssh/config`. A `Host *` block at the end stays at the end.
+
+**A Tailscale machine turns down my password.** Check the name in the password prompt, `you@machine's password:`. That's the account drawer logs in to. Press `Enter` to type another one, and `e` to save it. Before 0.3.1, drawer used your user name on this computer without asking.
 
 **A Tailscale machine is missing.** Press `.` to show offline machines and other people's. If it's still missing, check that it's in the output of `tailscale status` on this computer.
 

@@ -213,11 +213,14 @@ pub enum NameOp {
     Rename(String),
     /// Jump to a typed path.
     GoTo,
+    /// Which account to log in to a tailnet machine with.
+    Login,
 }
 
-/// One-line entry for a new folder, a rename, or a path to go to.
+/// One-line entry for a new folder, a rename, a path to go to, or a user name.
 pub struct NameInput {
     pub alias: String,
+    /// The folder it's about; for a login, the machine's address.
     pub dir: String,
     pub op: NameOp,
     pub input: Input,
@@ -343,6 +346,9 @@ pub struct App {
     /// User and port per tailnet destination, as ssh resolves them.
     resolved: HashMap<String, Host>,
     asked: HashSet<String>,
+    /// The account typed for a tailnet machine whose ssh config names none,
+    /// by alias. Kept for this run; `e` saves it to the config.
+    logins: HashMap<String, String>,
     /// Keeps a long machine list from starting hundreds of `ssh -G` at once.
     resolvers: Arc<Semaphore>,
     /// Also list tailnet machines that are offline or other people's.
@@ -397,6 +403,7 @@ impl App {
             tailnet_asked: Instant::now(),
             resolved: HashMap::new(),
             asked: HashSet::new(),
+            logins: HashMap::new(),
             resolvers: Arc::new(Semaphore::new(16)),
             show_all: false,
             machines_scroll: Cell::new(0),
@@ -595,10 +602,16 @@ impl App {
             _ => None,
         };
         self.hosts = tailscale::merge(&self.config, tailnet);
+        let local = hosts::local_user();
         for h in self.hosts.iter_mut().filter(|h| h.is_tailnet()) {
             if let Some(r) = self.resolved.get(h.dest()) {
-                h.user = r.user.clone();
+                // ssh falls back to this computer's user name, which is
+                // rarely the account on a server: treat that as not known.
+                h.user = r.user.clone().filter(|u| Some(u) != local.as_ref());
                 h.port = r.port;
+            }
+            if let Some(u) = self.logins.get(&h.alias) {
+                h.user = Some(u.clone());
             }
         }
         // A machine that left the config or the tailnet stays listed until its
@@ -669,8 +682,7 @@ impl App {
     /// Save a tailnet machine to the ssh config, filled in as far as we know
     /// it. The user name is what's usually missing, so typing starts there.
     fn open_save_form(&mut self, h: &Host) {
-        let local = std::env::var("USER").unwrap_or_default();
-        let user = h.user.clone().filter(|u| *u != local).unwrap_or_default();
+        let user = h.user.clone().unwrap_or_default();
         let port = h.port.filter(|p| *p != 22).map(|p| p.to_string()).unwrap_or_default();
         self.popup = Some(Popup::HostForm(Form {
             editing: None,
@@ -818,10 +830,35 @@ impl App {
     fn connect_selected(&mut self) {
         let Some(host) = self.current_host().cloned() else { return };
         self.attention.remove(&host.alias);
-        if self.sessions.get(&host.alias).is_some_and(|s| s.is_live()) {
+        let session = self.sessions.get(&host.alias);
+        if session.is_some_and(|s| s.is_live()) {
             self.focus = Focus::Shell;
             return;
         }
+        // A tailnet machine the ssh config says nothing about: ask whose
+        // account it is, and again if that one was turned down.
+        let refused = session.is_some_and(|s| s.refused());
+        if host.is_tailnet() && (host.user.is_none() || refused && self.logins.contains_key(&host.alias)) {
+            let typed = self.logins.get(&host.alias).cloned().unwrap_or_default();
+            self.popup = Some(Popup::Name(NameInput {
+                alias: host.alias.clone(),
+                dir: host.dest().to_string(),
+                op: NameOp::Login,
+                input: Input::from(typed),
+                error: None,
+            }));
+            return;
+        }
+        self.connect(&host);
+    }
+
+    fn connect(&mut self, host: &Host) {
+        // A typed login goes in the destination, so the file browser and
+        // forwards, which reuse it, log in the same way.
+        let dest = match self.logins.get(&host.alias) {
+            Some(u) if host.is_tailnet() => format!("{u}@{}", host.dest()),
+            _ => host.dest().to_string(),
+        };
         let dir = match &self.socket_dir {
             Ok(d) => d.clone(),
             Err(e) => return self.toast(format!("Cannot connect: {e}"), Tone::Bad),
@@ -829,7 +866,7 @@ impl App {
         let (rows, cols) = self.shell_size();
         let id = self.id();
         let tx = self.tx.clone();
-        match Session::spawn(id, &host.alias, host.dest(), rows, cols, &dir, move || {
+        match Session::spawn(id, &host.alias, &dest, rows, cols, &dir, move || {
             let _ = tx.send(Msg::Output);
         }) {
             Ok(s) => {
@@ -1961,7 +1998,7 @@ impl App {
             Act::Name(op) => {
                 let input = match &op {
                     NameOp::Rename(old) => Input::file_name(old),
-                    NameOp::Mkdir | NameOp::GoTo => Input::default(),
+                    NameOp::Mkdir | NameOp::GoTo | NameOp::Login => Input::default(),
                 };
                 self.popup = Some(Popup::Name(NameInput { alias, dir: cwd, op, input, error: None }));
             }
@@ -2041,11 +2078,20 @@ impl App {
                 NameOp::Rename(old) => {
                     remote::rename(&sftp, &remote::join(&dir, old), &target).await.map(|_| format!("Renamed to {name}"))
                 }
-                NameOp::GoTo => return,
+                NameOp::GoTo | NameOp::Login => return,
             };
             let select = result.is_ok().then_some(name);
             let _ = tx.send(Msg::FileOp { session: id, dir, select, result });
         });
+    }
+
+    /// Connect to a tailnet machine as the account just typed.
+    fn log_in(&mut self, alias: &str, user: String) {
+        self.logins.insert(alias.to_string(), user);
+        self.rebuild_hosts(Some(alias.to_string()));
+        if let Some(h) = self.hosts.iter().find(|h| h.alias == alias).cloned() {
+            self.connect(&h);
+        }
     }
 
     /// Show a typed path in the files pane.
@@ -2203,6 +2249,10 @@ impl App {
                         }
                         p.error = Some("Type a path".into());
                     }
+                    KeyCode::Enter if p.op == NameOp::Login => match login_name(p.input.as_str()) {
+                        Ok(user) => return self.log_in(&p.alias, user.to_string()),
+                        Err(e) => p.error = Some(e.into()),
+                    },
                     KeyCode::Enter => match remote::check_name(p.input.as_str()) {
                         Ok(name) if p.op == NameOp::Rename(name.to_string()) => return,
                         Ok(name) => {
@@ -2212,7 +2262,12 @@ impl App {
                         Err(e) => p.error = Some(e.into()),
                     },
                     _ => {
-                        if p.input.key(k, if p.op == NameOp::GoTo { 4096 } else { 255 }) {
+                        let max = match p.op {
+                            NameOp::GoTo => 4096,
+                            NameOp::Login => 32,
+                            _ => 255,
+                        };
+                        if p.input.key(k, max) {
                             p.error = None;
                         }
                     }
@@ -2529,6 +2584,18 @@ pub async fn run(terminal: &mut DefaultTerminal, welcome: bool) -> anyhow::Resul
     Ok(())
 }
 
+/// A user name ssh will take as one: what the config editor allows too.
+fn login_name(s: &str) -> Result<&str, &'static str> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("Type the user name");
+    }
+    if s.len() > 32 || s.starts_with('-') || !s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return Err("Letters, digits, . _ and - only");
+    }
+    Ok(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2635,6 +2702,61 @@ mod tests {
         assert_eq!(fields, ["pi", "pi.tail1234.ts.net", "someone-else", "2222", ""]);
         assert_eq!((f.focus, f.tailnet.as_deref()), (2, Some("pi")));
         assert!(f.spec().validated().is_ok());
+    }
+
+    #[test]
+    fn a_tailnet_machine_asks_which_account_first() {
+        let mut app = tailnet_app();
+        app.socket_dir = Err("no ssh in tests".into());
+        // ssh falls back to this computer's user name, so that says nothing.
+        app.on_msg(Msg::DeviceResolved(Host { user: hosts::local_user(), ..Host::new("pi.tail1234.ts.net") }));
+        app.on_key(KeyCode::Char('G').into());
+        assert_eq!(
+            app.current_host().map(|h| (h.alias.as_str(), h.address())),
+            Some(("pi", "pi.tail1234.ts.net".into()))
+        );
+        let login = |app: &App| match &app.popup {
+            Some(Popup::Name(p)) if p.op == NameOp::Login => {
+                Some((p.dir.clone(), p.input.as_str().to_string(), p.error.clone()))
+            }
+            _ => None,
+        };
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(login(&app), Some(("pi.tail1234.ts.net".into(), String::new(), None)));
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(login(&app).and_then(|l| l.2).as_deref(), Some("Type the user name"));
+        for c in "admin".chars() {
+            app.on_key(KeyCode::Char(c).into());
+        }
+        app.on_key(KeyCode::Enter.into());
+        assert!(app.popup.is_none());
+        // From now on it's shown, used without asking, and offered for saving.
+        assert_eq!(app.current_host().unwrap().address(), "admin@pi.tail1234.ts.net");
+        app.on_key(KeyCode::Enter.into());
+        assert!(app.popup.is_none());
+        app.focus = Focus::Machines;
+        app.on_key(KeyCode::Char('e').into());
+        let Some(Popup::HostForm(f)) = &app.popup else { panic!("no form") };
+        assert_eq!(f.fields[2].as_str(), "admin");
+    }
+
+    #[test]
+    fn a_user_name_from_the_config_is_used_as_it_is() {
+        let mut app = tailnet_app();
+        app.on_msg(Msg::DeviceResolved(Host { user: Some("pi-admin".into()), ..Host::new("pi.tail1234.ts.net") }));
+        app.socket_dir = Err("no ssh in tests".into());
+        app.on_key(KeyCode::Char('G').into());
+        app.on_key(KeyCode::Enter.into());
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn login_names_are_checked() {
+        assert_eq!(login_name(" admin "), Ok("admin"));
+        assert_eq!(login_name("first.last-2_x"), Ok("first.last-2_x"));
+        for bad in ["", "  ", "-oProxyCommand=x", "a b", "root@evil", "ä", &"a".repeat(33)] {
+            assert!(login_name(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

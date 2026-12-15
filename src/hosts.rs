@@ -185,6 +185,28 @@ pub(crate) fn parse_file(
     }
 }
 
+/// This computer's user name, which ssh logs in as when nothing names an
+/// account. Like ssh, from the user database rather than `$USER`.
+pub fn local_user() -> Option<String> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: getpwuid_r writes only into `pw` and `buf`, and `out` is
+        // either null or points at `pw`, whose strings live in `buf`.
+        unsafe {
+            let mut pw: libc::passwd = std::mem::zeroed();
+            let mut out: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out);
+            if rc != 0 || out.is_null() || pw.pw_name.is_null() {
+                return None;
+            }
+            let name = std::ffi::CStr::from_ptr(pw.pw_name).to_string_lossy().into_owned();
+            (!name.is_empty()).then_some(name)
+        }
+    })
+    .clone()
+}
+
 /// Resolve the effective user/host/port exactly as `ssh` will (`ssh -G`),
 /// without connecting.
 pub async fn resolve(alias: &str) -> Host {

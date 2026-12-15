@@ -212,10 +212,10 @@ fn scroll_mark(buf: &mut Buffer, x: u16, y: u16, rows: usize, top: usize, total:
 
 /// What's typed in a field, with its cursor, scrolled to fit `w` columns.
 /// `hint` shows while it's empty.
-fn input_line(input: &Input, w: usize, hint: &'static str) -> Line<'static> {
+fn input_line(input: &Input, w: usize, hint: &str) -> Line<'static> {
     let caret = Span::styled("▏", st(BRASS));
     if input.is_empty() {
-        return Line::from(vec![caret, Span::styled(hint, meta())]);
+        return Line::from(vec![caret, Span::styled(clip(hint, w.saturating_sub(1)), meta())]);
     }
     let (before, after) = input.split();
     let (before, after) = (safe(before), safe(after));
@@ -726,10 +726,14 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
 
     if !s.is_live() {
         let failed = matches!(s.state, State::Failed(_));
-        let msg = Line::styled(
-            if failed { " Couldn't connect. " } else { " Session ended. " },
-            st(if failed { ERR } else { IVORY }).add_modifier(Modifier::BOLD),
-        );
+        let refused = s.refused();
+        let text = match &h.user {
+            _ if !failed => " Session ended. ".to_string(),
+            Some(u) if refused => format!(" Login refused for {}. ", clip(&safe(u), 32)),
+            None if refused => " Login refused. ".into(),
+            _ => " Couldn't connect. ".into(),
+        };
+        let msg = Line::styled(text, st(if failed { ERR } else { IVORY }).add_modifier(Modifier::BOLD));
         let bar = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
         let buf = f.buffer_mut();
         fill(buf, bar, CARD);
@@ -978,6 +982,8 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     let filtering = session.is_some_and(|s| s.files.filtering);
     let connected = session.is_some_and(|s| s.state == State::Connected);
     let browsing = session.is_some_and(|s| s.files.sftp.is_some());
+    // The same words as the bar in the shell pane.
+    let again = if session.is_some_and(|s| matches!(s.state, State::Failed(_))) { "try again" } else { "reconnect" };
     // Tailnet machines are saved to the config rather than edited there.
     let edit = if app.current_host().is_some_and(|h| h.is_tailnet()) { ("e", "save") } else { ("e", "edit") };
     let (help, quit) = (("?", "help"), ("q", "quit"));
@@ -995,7 +1001,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
             quit,
         ],
         Focus::Machines if session.is_some() && !live => {
-            vec![("enter", "reconnect"), ("x", "close"), edit, ("/", "search"), help, quit]
+            vec![("enter", again), ("x", "close"), edit, ("/", "search"), help, quit]
         }
         Focus::Machines if edit.1 == "save" => {
             vec![("enter", "connect"), edit, ("a", "add"), ("/", "search"), help, quit]
@@ -1026,7 +1032,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
             v
         }
         Focus::Shell if session.is_some() => {
-            vec![("enter", "reconnect"), ("x", "close"), ("tab", "next pane"), help, quit]
+            vec![("enter", again), ("x", "close"), ("tab", "next pane"), help, quit]
         }
         Focus::Files if filtering => vec![("enter", "keep filter"), ("esc", "clear"), ("↑↓", "move")],
         Focus::Files if browsing => vec![
@@ -1791,27 +1797,38 @@ fn draw_name(f: &mut Frame, area: Rect, app: &App, p: &NameInput) {
         NameOp::Mkdir => ("new folder", "create"),
         NameOp::Rename(_) => ("rename", "rename"),
         NameOp::GoTo => ("go to", "go"),
+        NameOp::Login => ("log in", "connect"),
     };
-    let inner = card(f, app, area, 60, 12, title);
+    // The login card has a tip under the error line.
+    let inner = card(f, app, area, 60, if p.op == NameOp::Login { 13 } else { 12 }, title);
     let buf = f.buffer_mut();
     let w = inner.width as usize;
     let mut head = vec![Span::styled(p.alias.clone(), st(tab_for(&p.alias)).add_modifier(Modifier::BOLD))];
-    head.push(Span::styled(format!(":{}", clip_left(&safe(&p.dir), w.saturating_sub(p.alias.len() + 2))), st(IVORY)));
+    let room = w.saturating_sub(width(&p.alias) + 3);
+    head.push(match p.op {
+        NameOp::Login => Span::styled(format!(" · {}", clip(&safe(&p.dir), room)), st(GRAIN)),
+        _ => Span::styled(format!(":{}", clip_left(&safe(&p.dir), room + 1)), st(IVORY)),
+    });
     put(buf, inner.x, inner.y, Line::from(head), inner.width);
-    if let NameOp::Rename(old) = &p.op {
-        put(
-            buf,
-            inner.x,
-            inner.y + 1,
-            Line::styled(format!("was {}", clip(&safe(old), w.saturating_sub(4))), meta()),
-            inner.width,
-        );
+    let below = match &p.op {
+        NameOp::Rename(old) => Some(format!("was {}", clip(&safe(old), w.saturating_sub(4)))),
+        NameOp::Login => Some(clip("Your ssh config doesn't say which account to use.", w)),
+        _ => None,
+    };
+    if let Some(text) = below {
+        put(buf, inner.x, inner.y + 1, Line::styled(text, meta()), inner.width);
     }
+    let login_hint = format!("your user name on {}", p.alias);
     let hint = match &p.op {
         NameOp::GoTo => "/etc/nginx, ~/docker or ..",
+        NameOp::Login => &login_hint,
         _ => "a name",
     };
     put(buf, inner.x, inner.y + 3, input_line(&p.input, w, hint), inner.width);
+    if p.op == NameOp::Login && inner.height > 7 {
+        let tip = "Save the machine with e and drawer won't ask again.";
+        put(buf, inner.x, inner.y + 6, Line::styled(clip(tip, w), faint()), inner.width);
+    }
     rule(buf, inner, inner.y + 4, BRASS);
     if let Some(e) = &p.error {
         put(
@@ -2072,6 +2089,8 @@ mod tests {
             Some(name(NameOp::Mkdir, None)),
             Some(name(NameOp::Rename(alias()), bad())),
             Some(name(NameOp::GoTo, bad())),
+            Some(name(NameOp::Login, None)),
+            Some(name(NameOp::Login, bad())),
             Some(preview(PreviewBody::Loading)),
             Some(preview(PreviewBody::Binary)),
             Some(preview(PreviewBody::Failed(alias()))),

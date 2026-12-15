@@ -243,6 +243,13 @@ impl Session {
         matches!(self.state, State::Connecting | State::Connected)
     }
 
+    /// ssh gave up because the machine turned the login down: a wrong user
+    /// name or password, or a key it doesn't take.
+    pub fn refused(&self) -> bool {
+        matches!(self.state, State::Failed(_))
+            && self.parser.lock().is_ok_and(|p| p.screen().contents().contains("Permission denied"))
+    }
+
     pub fn write(&mut self, bytes: &[u8]) {
         if !self.is_live() {
             return;

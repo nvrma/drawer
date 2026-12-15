@@ -2,6 +2,13 @@
 
 All notable changes to drawer are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+- **Tailscale machines turned down the right password.** When your ssh config named no account for a machine, drawer logged in as your user name on this computer, which a server rarely has. Now it asks for your user name on the machine the first time you connect, and uses it until you quit. `e` saves it to your ssh config with that user filled in.
+- A login that's turned down says so, with the account it tried: "Login refused for pi." `Enter` asks for the user name again.
+- The footer says "try again" after a failed connection, like the shell pane.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
@@ -73,6 +80,7 @@ First release.
 - Uses the terminal's own colour palette, so it follows your theme.
 - One-line installer with checksum verification and prebuilt binaries for Linux and macOS (x86_64 and ARM64).
 
+[0.3.1]: https://github.com/nvrma/drawer/releases/tag/v0.3.1
 [0.3.0]: https://github.com/nvrma/drawer/releases/tag/v0.3.0
 [0.2.0]: https://github.com/nvrma/drawer/releases/tag/v0.2.0
 [0.1.0]: https://github.com/nvrma/drawer/releases/tag/v0.1.0
