@@ -3,25 +3,40 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Auto release (auto-release.yml) calls this after it tags a new version.
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to build, such as v0.4.0
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+# Only one build runs per version.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   create-release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
       # A draft, with this version's part of CHANGELOG.md as its notes. It's
       # published once every download is attached (the publish job below).
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
           cat >> notes.md <<EOF
 
@@ -43,8 +58,8 @@ jobs:
 
           All release notes: https://nakulv.com/drawer/releases/
           EOF
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "drawer $GITHUB_REF_NAME" --notes-file notes.md --draft --verify-tag
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "drawer $TAG" --notes-file notes.md --draft --verify-tag
 
   build:
     needs: create-release
@@ -62,6 +77,8 @@ jobs:
           - { target: aarch64-pc-windows-msvc, os: windows-latest, cross: false }
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -105,7 +122,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
 
   # Publish only once every build is attached, so a release never shows up
   # with missing downloads. If a build fails, the release stays a draft; run
@@ -118,10 +135,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          count=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
-          echo "$GITHUB_REF_NAME has $count assets"
+          count=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+          echo "$TAG has $count assets"
           if [ "$count" -lt 12 ]; then
             echo "Expected 12 assets, so the release stays a draft" >&2
             exit 1
           fi
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

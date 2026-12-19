@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - run: shellcheck install.sh
+      - run: shellcheck install.sh .github/scripts/release-plan.sh
       - name: The PowerShell installer parses
         shell: pwsh
         run: |

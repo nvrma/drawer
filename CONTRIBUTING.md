@@ -61,6 +61,7 @@ The interface follows [DESIGN.md](DESIGN.md). In short:
 
 ## Releasing (maintainers)
 
-1. Bump `version` in `Cargo.toml` and add a `CHANGELOG.md` entry.
-2. Commit, then tag and push: `git tag v0.x.y && git push origin v0.x.y`.
-3. The release workflow builds the binaries, checksums them and attaches them to the GitHub release. `install.sh` picks up the new version automatically.
+1. Bump `version` in `Cargo.toml` and add a `## [x.y.z] - date` section to `CHANGELOG.md`.
+2. Merge it to `main`. Once CI passes, the auto-release workflow tags that commit, makes a draft release with the changelog section as its notes, builds Linux, macOS and Windows binaries, attaches them with their checksums, and only then publishes it. `install.sh` and `install.ps1` pick up the new version automatically.
+
+Nothing releases until the version changes. Pushing a `v*` tag by hand still works too.

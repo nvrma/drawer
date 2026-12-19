@@ -1,0 +1,92 @@
+name: Auto release
+
+# When CI passes on main and the version in Cargo.toml has gone up, tag that
+# commit, make a draft GitHub release with the CHANGELOG section as its notes,
+# build and attach the binaries, and only then publish it. So nobody sees a
+# release, and the installer never picks one, before every download is there.
+# Nothing happens when the version is unchanged, so ordinary pushes to main
+# never release.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run at a time, so two quick pushes can't release the same version twice.
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Compare Cargo.toml with the existing tags
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref | sub("^refs/tags/"; "")')
+          sh .github/scripts/release-plan.sh "$tags" | tee -a "$GITHUB_OUTPUT"
+      - name: Tag the commit and make a draft release
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # A draft has no tag of its own, so make the tag first; the build
+          # checks out this tag.
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          # Every release ends with how to update.
+          if [ -s release-notes.md ]; then
+            cat >> release-notes.md <<'EOF'
+
+          ### Update
+
+          Quit drawer, then run the installer again. It installs this release over the old one:
+
+          ```sh
+          curl -fsSL https://nakulv.com/drawer/install.sh | sh
+          ```
+
+          On Windows, in PowerShell:
+
+          ```powershell
+          irm https://nakulv.com/drawer/install.ps1 | iex
+          ```
+
+          Installed with Cargo? `cargo install --locked --force --git https://github.com/nvrma/drawer`
+
+          All release notes: https://nakulv.com/drawer/releases/
+          EOF
+          fi
+          set -- --title "drawer $TAG" --verify-tag --draft
+          if [ -s release-notes.md ]; then set -- "$@" --notes-file release-notes.md; else set -- "$@" --generate-notes; fi
+          if [ "$PRERELEASE" = true ]; then set -- "$@" --prerelease; fi
+          gh release create "$TAG" "$@"
+
+  # A release made with the workflow's own token doesn't start other
+  # workflows, so the binaries are built here by calling the release workflow,
+  # which publishes the draft once every build is attached.
+  binaries:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
