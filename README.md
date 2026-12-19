@@ -6,15 +6,35 @@
 
 [![CI](https://github.com/nvrma/drawer/actions/workflows/ci.yml/badge.svg)](https://github.com/nvrma/drawer/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nvrma/drawer?sort=semver)](https://github.com/nvrma/drawer/releases)
+[![Platforms](https://img.shields.io/badge/runs_on-Linux%20·%20macOS%20·%20Windows-555)](#install)
+[![Downloads](https://img.shields.io/github/downloads/nvrma/drawer/total?color=555)](https://github.com/nvrma/drawer/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[**Website & docs**](https://nakulv.com/drawer/) · [Releases](https://github.com/nvrma/drawer/releases) · [Release notes](https://nakulv.com/drawer/releases/)
+**[Website & docs](https://nakulv.com/drawer/)** · [Install](#install) · [Keys](#keys) · [Releases](https://github.com/nvrma/drawer/releases) · [Release notes](https://nakulv.com/drawer/releases/)
 
 <img src="docs/screenshot.png" alt="drawer: machines from the ssh config and Tailscale on the left, a live shell in the middle, the machine's files on the right" width="900">
 
 </div>
 
+<br>
+
+```sh
+curl -fsSL https://nakulv.com/drawer/install.sh | sh      # macOS and Linux
+irm https://nakulv.com/drawer/install.ps1 | iex           # Windows, in PowerShell
+```
+
 drawer is a fast terminal app for the machines you SSH into every day: homelab boxes, Raspberry Pis, a NAS, a VPS. It's built for the keyboard and works with the mouse too. Pick a machine on the left and you get a real shell in the middle and that machine's files on the right. Press `d` to download a file or folder, `u` to upload one, `p` to preview one, and `f` to forward a port. There's nothing to sign up for and no separate vault: your machines come straight from `~/.ssh/config`, and from [Tailscale](https://tailscale.com) if you use it.
+
+<table>
+<tr>
+<td width="50%"><b>Three panes, one screen</b><br>Your machines, a full interactive shell (<code>vim</code>, <code>htop</code>, colours, everything) and that machine's files, side by side.</td>
+<td width="50%"><b>Files without scp</b><br>Download and upload files or whole folders, preview text in place, rename, delete and make folders. Nothing is ever overwritten.</td>
+</tr>
+<tr>
+<td><b>Ports in one key</b><br>Reach a machine's web UI or database at <code>localhost</code>, or start a SOCKS proxy, with <kbd>f</kbd>. Forwards listen on 127.0.0.1 only.</td>
+<td><b>Nothing new to trust</b><br>No account, no vault, no agent. It uses your own <code>ssh</code> and <code>~/.ssh/config</code>, so keys, <code>ProxyJump</code> and host checks work as always.</td>
+</tr>
+</table>
 
 ## Install
 
@@ -229,6 +249,16 @@ On Windows, run the PowerShell command again. To pin a version, set `DRAWER_VERS
 ## Contributing
 
 Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). The design rules for the interface are in [DESIGN.md](DESIGN.md).
+
+## More terminal tools
+
+drawer is one of three small, fast terminal apps that work the same way: one screen, mouse and keyboard, your terminal's own colours, on Linux, macOS and Windows.
+
+| | |
+|---|---|
+| **drawer** | Your SSH machines, a live shell and their files on one screen. |
+| **[rounds](https://github.com/nvrma/rounds)** | What needs you across all your machines, with the fix one key away. |
+| **[remold](https://github.com/nvrma/remold)** | Convert and shrink any file, without touching the original. |
 
 ## License
 
