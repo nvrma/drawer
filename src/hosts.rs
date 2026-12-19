@@ -186,7 +186,16 @@ pub(crate) fn parse_file(
 }
 
 /// This computer's user name, which ssh logs in as when nothing names an
+/// account.
+#[cfg(not(unix))]
+pub fn local_user() -> Option<String> {
+    // Windows OpenSSH logs in as the Windows account name.
+    std::env::var("USERNAME").ok().filter(|n| !n.is_empty())
+}
+
+/// This computer's user name, which ssh logs in as when nothing names an
 /// account. Like ssh, from the user database rather than `$USER`.
+#[cfg(unix)]
 pub fn local_user() -> Option<String> {
     static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {

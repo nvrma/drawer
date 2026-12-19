@@ -15,12 +15,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # A draft, with this version's part of CHANGELOG.md as its notes. It's
+      # published once every download is attached (the publish job below).
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          cat >> notes.md <<EOF
+
+          ### Update
+
+          Quit drawer, then run the installer again. It installs this release over the old one:
+
+          \`\`\`sh
+          curl -fsSL https://nakulv.com/drawer/install.sh | sh
+          \`\`\`
+
+          On Windows, in PowerShell:
+
+          \`\`\`powershell
+          irm https://nakulv.com/drawer/install.ps1 | iex
+          \`\`\`
+
+          Installed with Cargo? \`cargo install --locked --force --git https://github.com/nvrma/drawer\`
+
+          All release notes: https://nakulv.com/drawer/releases/
+          EOF
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "drawer $GITHUB_REF_NAME" --generate-notes --verify-tag
+            || gh release create "$GITHUB_REF_NAME" --title "drawer $GITHUB_REF_NAME" --notes-file notes.md --draft --verify-tag
 
   build:
     needs: create-release
@@ -34,6 +58,8 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true }
           - { target: x86_64-apple-darwin, os: macos-latest, cross: false }
           - { target: aarch64-apple-darwin, os: macos-latest, cross: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, cross: false }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, cross: false }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -56,14 +82,46 @@ jobs:
             cargo build --release --locked --target ${{ matrix.target }}
           fi
       - name: Package and checksum
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           archive="drawer-${{ matrix.target }}.tar.gz"
           tar -czf "$archive" -C "target/${{ matrix.target }}/release" drawer
           if command -v sha256sum >/dev/null; then sha256sum "$archive" > "$archive.sha256"; else shasum -a 256 "$archive" > "$archive.sha256"; fi
           cat "$archive.sha256"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      # Windows gets a zip with drawer.exe, checksummed in the same format.
+      - name: Package and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "drawer-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/drawer.exe" -DestinationPath $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii -NoNewline "$archive.sha256"
+          Get-Content "$archive.sha256"
+          "ARCHIVE=$archive" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Upload to the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" "drawer-${{ matrix.target }}.tar.gz" "drawer-${{ matrix.target }}.tar.gz.sha256" --clobber
+        run: gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+
+  # Publish only once every build is attached, so a release never shows up
+  # with missing downloads. If a build fails, the release stays a draft; run
+  # the failed jobs again and this publishes it.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+          echo "$GITHUB_REF_NAME has $count assets"
+          if [ "$count" -lt 12 ]; then
+            echo "Expected 12 assets, so the release stays a draft" >&2
+            exit 1
+          fi
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

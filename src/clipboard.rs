@@ -25,7 +25,10 @@ pub fn copy(text: &str) {
 }
 
 fn native(text: &str) {
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+    // Windows Terminal takes OSC 52; `clip` would mangle anything but ASCII.
+    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+        &[]
+    } else if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]
     } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]

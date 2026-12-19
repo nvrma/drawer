@@ -814,6 +814,21 @@ impl App {
     }
 
     fn copy_key(&mut self, alias: String, key: String) {
+        if !crate::session::SHARED {
+            // Windows: no shared connection to add it over, so hand over the
+            // command to paste into the shell, which is logged in.
+            match remote::install_key_command(&key) {
+                Some(cmd) => {
+                    crate::clipboard::copy(&cmd);
+                    self.toast(
+                        format!("Copied a command that adds your key; paste it into {alias}'s shell"),
+                        Tone::Info,
+                    );
+                }
+                None => self.toast("That doesn't look like an SSH public key", Tone::Bad),
+            }
+            return;
+        }
         let Some((dest, path)) = self.sessions.get(&alias).map(|s| (s.dest.clone(), s.control_path.clone())) else {
             return;
         };
@@ -2141,7 +2156,13 @@ impl App {
 
     /// Open a URL in the default browser of the computer drawer runs on.
     fn open_url(&mut self, url: &str) {
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
         let spawned = std::process::Command::new(opener)
             .arg(url)
             .stdin(std::process::Stdio::null())
@@ -2492,7 +2513,7 @@ fn expand_local(input: &str) -> PathBuf {
     if t == "~" {
         return dirs::home_dir().unwrap_or_default();
     }
-    if let Some(rest) = t.strip_prefix("~/") {
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\").filter(|_| cfg!(windows))) {
         // `~//x` is still in the home folder; joining "/x" would leave it.
         return dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches('/'));
     }
@@ -2502,7 +2523,9 @@ fn expand_local(input: &str) -> PathBuf {
 /// Shell-style completion for a local path. Returns the completed input and
 /// up to 8 candidate names in the directory being typed into.
 pub fn complete(input: &str) -> (String, Vec<String>) {
-    let (dir_part, prefix) = match input.rfind('/') {
+    // Windows takes either slash.
+    let sep = if cfg!(windows) { input.rfind(['/', '\\']) } else { input.rfind('/') };
+    let (dir_part, prefix) = match sep {
         Some(i) => (&input[..=i], &input[i + 1..]),
         None => ("", input),
     };

@@ -6,6 +6,7 @@
 # Downloads the latest prebuilt binary for your OS/CPU from GitHub Releases,
 # verifies its SHA-256 checksum, and installs it to ~/.local/bin (no sudo).
 # Falls back to building from source with cargo when no prebuilt binary fits.
+# On Windows, use install.ps1 from PowerShell instead.
 #
 # Options (environment variables):
 #   DRAWER_INSTALL_DIR   where to put the binary   (default: ~/.local/bin)
@@ -86,6 +87,12 @@ main() {
 
     tmp=$(mktemp -d 2>/dev/null || mktemp -d -t drawer)
     trap 'rm -rf "$tmp"' EXIT INT TERM
+
+    case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*)
+            die "on Windows, install from PowerShell instead:
+  irm https://nakulv.com/drawer/install.ps1 | iex" ;;
+    esac
 
     if target=$(detect_target); then
         if [ "$VERSION" = "latest" ]; then

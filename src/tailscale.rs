@@ -99,12 +99,17 @@ pub fn enabled() -> bool {
 
 /// Where the client may be. The macOS app carries its command line inside the
 /// bundle and doesn't put it on PATH.
+#[cfg(not(windows))]
 const CLIENTS: [&str; 4] = [
     "tailscale",
     "/usr/local/bin/tailscale",
     "/opt/homebrew/bin/tailscale",
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
 ];
+
+/// The Windows installer puts it on PATH and in Program Files.
+#[cfg(windows)]
+const CLIENTS: [&str; 2] = ["tailscale", r"C:\Program Files\Tailscale\tailscale.exe"];
 
 /// Ask the local client. None means it didn't answer in time; keep whatever
 /// was known before.

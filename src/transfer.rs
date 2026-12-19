@@ -396,6 +396,7 @@ mod tests {
         assert_eq!(b, t.path().join("logs (1)"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_walk_skips_symlinks() {
         let t = tempfile::tempdir().unwrap();

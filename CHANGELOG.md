@@ -2,6 +2,16 @@
 
 All notable changes to drawer are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-19
+
+### Added
+- **Windows.** drawer runs on Windows 10 and 11, on x86_64 and ARM64, best in Windows Terminal. It uses the OpenSSH client that comes with Windows and reads `%USERPROFILE%\.ssh\config`. Install it from PowerShell:
+  ```powershell
+  irm https://nakulv.com/drawer/install.ps1 | iex
+  ```
+  Windows' OpenSSH can't share one connection between programs, so on Windows the file browser and port forwards open connections of their own. They work with an SSH key or ssh-agent; with a password alone, the shell works and the files pane says it needs a key. `K` copies a command that adds your key, to paste into the machine's shell.
+- Releases now include Windows downloads (`.zip`, with checksums), and are published only once every download is attached.
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed

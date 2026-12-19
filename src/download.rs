@@ -85,7 +85,12 @@ pub fn tilde(p: &Path) -> String {
     if let Some(home) = dirs::home_dir()
         && let Ok(rest) = p.strip_prefix(&home)
     {
-        return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
+        // One kind of slash, which Windows takes too.
+        let mut rest = rest.display().to_string();
+        if cfg!(windows) {
+            rest = rest.replace('\\', "/");
+        }
+        return if rest.is_empty() { "~".into() } else { format!("~/{rest}") };
     }
     p.display().to_string()
 }
@@ -139,6 +144,7 @@ mod tests {
         assert!(!part.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn finalize_does_not_follow_symlink() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "drawer"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A terminal UI for SSH: your machines, a live shell and their files on one screen"
@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/nvrma/drawer"
 homepage = "https://nakulv.com/drawer/"
 readme = "README.md"
-keywords = ["ssh", "tui", "sftp", "terminal", "homelab"]
+keywords = ["ssh", "tui", "sftp", "terminal", "windows"]
 categories = ["command-line-utilities", "network-programming"]
 exclude = ["docs/*.png", ".github/", ".impeccable/"]
 

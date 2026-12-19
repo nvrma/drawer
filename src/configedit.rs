@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -301,11 +302,32 @@ fn real_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// A file's permission bits, kept across an edit. Windows has none to keep.
+#[cfg(unix)]
+fn mode_of(path: &Path) -> Result<u32> {
+    Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn mode_of(_: &Path) -> Result<u32> {
+    Ok(0o600)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) -> Result<()> {
+    Ok(())
+}
+
 /// Read, transform, and atomically replace a config file.
 pub fn modify(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<PathBuf> {
     let real = real_path(path)?;
     let (before, mode) = match fs::read_to_string(&real) {
-        Ok(t) => (t, fs::metadata(&real)?.permissions().mode() & 0o777),
+        Ok(t) => (t, mode_of(&real)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o600),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", real.display())),
     };
@@ -315,12 +337,11 @@ pub fn modify(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<Pat
     let name = real.file_name().unwrap_or_default().to_string_lossy().to_string();
     let tmp = dir.join(format!(".{name}.drawer-tmp-{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .with_context(|| format!("cannot write in {}", dir.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(mode);
+    let mut file = opts.open(&tmp).with_context(|| format!("cannot write in {}", dir.display()))?;
     let write = (|| -> Result<()> {
         file.write_all(after.as_bytes())?;
         file.sync_all()?;
@@ -332,7 +353,7 @@ pub fn modify(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<Pat
         if !before.is_empty() {
             let bak = dir.join(format!("{name}.drawer.bak"));
             fs::write(&bak, &before)?;
-            fs::set_permissions(&bak, fs::Permissions::from_mode(mode))?;
+            set_mode(&bak, mode)?;
         }
         fs::rename(&tmp, &real)?;
         Ok(())
@@ -480,6 +501,7 @@ Host *.lan
         assert!(!is_shared(&f, "pi"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn modify_follows_symlink_keeps_backup_and_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -503,6 +525,7 @@ Host *.lan
         assert_eq!(fs::read_to_string(&real).unwrap(), before);
     }
 
+    #[cfg(unix)]
     #[test]
     fn modify_creates_new_file_private() {
         let dir = tempfile::tempdir().unwrap();

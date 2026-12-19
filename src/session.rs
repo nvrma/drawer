@@ -7,12 +7,13 @@
 
 use std::cell::Cell;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use russh_sftp::client::SftpSession;
 
@@ -136,6 +137,8 @@ pub struct Session {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     pub control_path: PathBuf,
+    /// When the shell last printed anything.
+    quiet_since: Arc<Mutex<Instant>>,
     pub state: State,
     pub size: (u16, u16),
     pub files: Files,
@@ -144,9 +147,23 @@ pub struct Session {
     pub forwards: Vec<Forward>,
 }
 
+/// Whether sessions share one connection through an OpenSSH control socket.
+/// Windows' OpenSSH can't multiplex, so there the file browser, key copy and
+/// port forwards each open a connection of their own, which needs a key.
+pub const SHARED: bool = cfg!(unix);
+
+/// Windows has no control sockets; this is only a name to tell sessions apart.
+#[cfg(not(unix))]
+pub fn runtime_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("drawer");
+    std::fs::create_dir_all(&dir).context("cannot create drawer's temp folder")?;
+    Ok(dir)
+}
+
 /// Private directory for control sockets: $XDG_RUNTIME_DIR/drawer, or
 /// /tmp/drawer-<uid>. Refuses to use a directory that is a symlink, not ours,
 /// or readable by anyone else.
+#[cfg(unix)]
 pub fn runtime_dir() -> Result<PathBuf> {
     let uid = unsafe { libc::getuid() };
     let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
@@ -160,7 +177,7 @@ pub fn runtime_dir() -> Result<PathBuf> {
     }
     let md = std::fs::symlink_metadata(&dir)?;
     if !md.is_dir() || md.uid() != uid {
-        bail!("{} is not a directory owned by you", dir.display());
+        anyhow::bail!("{} is not a directory owned by you", dir.display());
     }
     if md.permissions().mode() & 0o077 != 0 {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -190,9 +207,12 @@ impl Session {
 
         let mut cmd = CommandBuilder::new("ssh");
         cmd.args(crate::hosts::base_args());
-        cmd.args(["-o", "ControlMaster=yes", "-o"]);
-        cmd.arg(format!("ControlPath={}", control_path.display()));
-        cmd.args(["-o", "ControlPersist=no", "--", dest]);
+        if SHARED {
+            cmd.args(["-o", "ControlMaster=yes", "-o"]);
+            cmd.arg(format!("ControlPath={}", control_path.display()));
+            cmd.args(["-o", "ControlPersist=no"]);
+        }
+        cmd.args(["--", dest]);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         if let Some(home) = dirs::home_dir() {
@@ -205,6 +225,8 @@ impl Session {
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
         let p = Arc::clone(&parser);
+        let quiet_since = Arc::new(Mutex::new(Instant::now()));
+        let q = Arc::clone(&quiet_since);
         std::thread::Builder::new().name(format!("pty-{id}")).spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             loop {
@@ -213,6 +235,9 @@ impl Session {
                     Ok(n) => {
                         if let Ok(mut parser) = p.lock() {
                             parser.process(&buf[..n]);
+                        }
+                        if let Ok(mut t) = q.lock() {
+                            *t = Instant::now();
                         }
                         on_output();
                     }
@@ -231,6 +256,7 @@ impl Session {
             master: pair.master,
             child,
             control_path,
+            quiet_since,
             state: State::Connecting,
             size: (rows, cols),
             files: Files::default(),
@@ -336,13 +362,35 @@ impl Session {
             return true;
         }
         // OpenSSH only opens the control socket after authentication succeeds.
-        if self.state == State::Connecting && self.control_path.exists() {
+        let in_now = if SHARED { self.control_path.exists() } else { self.looks_logged_in() };
+        if self.state == State::Connecting && in_now {
             self.state = State::Connected;
             return true;
         }
         false
     }
 
+    /// Without a control socket (Windows), the login is done once the machine
+    /// has printed something that isn't one of ssh's own questions, and then
+    /// gone quiet for a moment.
+    fn looks_logged_in(&self) -> bool {
+        let quiet = self.quiet_since.lock().map(|t| t.elapsed().as_millis() >= 700).unwrap_or(false);
+        let text = self.parser.lock().map(|p| p.screen().contents()).unwrap_or_default();
+        quiet && signed_in(&text)
+    }
+}
+
+/// Whether a screen that ssh has been writing to shows a logged-in machine
+/// rather than a question from ssh, or nothing yet.
+pub fn signed_in(screen: &str) -> bool {
+    let Some(last) = screen.lines().rev().map(str::trim).find(|l| !l.is_empty()) else { return false };
+    let last = last.to_lowercase();
+    let asking = ["password", "passphrase", "(yes/no", "fingerprint", "verification code", "one-time", "pin for"];
+    let failing = ["permission denied", "connection refused", "timed out", "could not resolve", "connection closed"];
+    !asking.iter().chain(failing.iter()).any(|w| last.contains(w)) && !last.starts_with("warning: permanently added")
+}
+
+impl Session {
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.try_wait();
@@ -352,12 +400,27 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.kill();
+        if !SHARED {
+            crate::remote::end_forwards(&self.control_path);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_is_told_from_ssh_asking() {
+        assert!(!signed_in(""));
+        assert!(!signed_in("nv@box's password: "));
+        assert!(!signed_in("Are you sure you want to continue connecting (yes/no/[fingerprint])? "));
+        assert!(!signed_in("Enter passphrase for key 'C:\\Users\\nv/.ssh/id_ed25519': "));
+        assert!(!signed_in("nv@box: Permission denied (publickey,password)."));
+        assert!(!signed_in("Warning: Permanently added 'box' (ED25519) to the list of known hosts.\n"));
+        assert!(signed_in("Welcome to Ubuntu 24.04\n\nnv@box:~$ "));
+        assert!(signed_in("Last login: Fri Dec 19\n[nv@box ~]# "));
+    }
     use crate::remote::Kind;
 
     fn e(name: &str, kind: Kind, size: u64, mtime: i64) -> Entry {

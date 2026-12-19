@@ -18,16 +18,24 @@ drawer is a fast terminal app for the machines you SSH into every day: homelab b
 
 ## Install
 
+**macOS and Linux:**
+
 ```sh
 curl -fsSL https://nakulv.com/drawer/install.sh | sh
 ```
 
-The script:
-- downloads the prebuilt binary for your system (Linux or macOS, x86_64 or ARM64);
-- checks its SHA-256 checksum;
-- installs it to `~/.local/bin`, with no `sudo`.
+**Windows 10 and 11** (in PowerShell):
 
-To install somewhere else, set `DRAWER_INSTALL_DIR`. You can [read the script first](install.sh) if you'd like.
+```powershell
+irm https://nakulv.com/drawer/install.ps1 | iex
+```
+
+The scripts:
+- download the prebuilt binary for your system (Linux, macOS or Windows, x86_64 or ARM64);
+- check its SHA-256 checksum;
+- install it for you only, with no `sudo` or administrator: to `~/.local/bin`, or on Windows to `%LOCALAPPDATA%\Programs\drawer`, which is added to your PATH.
+
+To install somewhere else, set `DRAWER_INSTALL_DIR`. You can read [install.sh](install.sh) or [install.ps1](install.ps1) first if you'd like.
 
 <details>
 <summary>Other ways to install</summary>
@@ -48,13 +56,13 @@ cargo build --release
 
 </details>
 
-drawer needs the OpenSSH client (`ssh`), which almost every Linux and macOS system already has. For icons, use a [Nerd Font](https://www.nerdfonts.com); without one, set `DRAWER_NO_ICONS=1`.
+drawer needs the OpenSSH client (`ssh`), which almost every Linux and macOS system already has. Windows 10 and 11 include it too; if `ssh` isn't found, add **OpenSSH Client** in Settings › System › Optional features. For icons, use a [Nerd Font](https://www.nerdfonts.com); without one, set `DRAWER_NO_ICONS=1`.
 
 ## Features
 
 - **Three panes, one screen:** machines, a full interactive shell (colours, `vim`, `htop`, everything), and a file browser for the same machine.
 - **Tailscale built in:** if this computer is on a tailnet, its machines show up by themselves, with who's online. There's nothing to set up, and nothing is added to your ssh config unless you save it.
-- **One login per machine:** the file browser and port forwards reuse the shell's connection, so you type your password (or use your key) once.
+- **One login per machine:** the file browser and port forwards reuse the shell's connection, so you type your password (or use your key) once. (On Windows, see the FAQ.)
 - **Mouse and keyboard:** click to focus and pick, double-click to connect or open, scroll anything with the wheel, and drag in the shell to copy text. Every key hint can be clicked. Everything still works from the keyboard alone.
 - **Scrollback that works:** scroll the shell with the wheel or `Alt+PgUp`, even in terminals that keep `Shift+PgUp` for themselves. `Alt+z` zooms the shell to the full window.
 - **Download and upload:** files or whole folders. A confirmation shows exactly what goes where, nothing is ever overwritten, and progress shows speed and time left.
@@ -133,7 +141,7 @@ Text fields have a cursor: `←` `→`, `Home` `End`, `Ctrl+a` `Ctrl+e`, `Ctrl+w
 | shell | double-click, triple-click | copy a word, copy a line |
 | shell | `Shift`+drag | your terminal's own selection |
 
-When a program in the shell uses the mouse (`htop`, `vim` with `mouse=a`, `tmux`), it gets your clicks and wheel instead; hold `Shift` to select text anyway. In full-screen programs that don't use the mouse, such as `less` and `man`, the wheel scrolls the program, as it would in your terminal. Copying uses your terminal's clipboard support (OSC 52) and, on your own computer, `wl-copy`, `xclip`, `xsel` or `pbcopy` if one is installed. To turn the mouse off and leave it to your terminal, set `DRAWER_NO_MOUSE=1`.
+When a program in the shell uses the mouse (`htop`, `vim` with `mouse=a`, `tmux`), it gets your clicks and wheel instead; hold `Shift` to select text anyway. In full-screen programs that don't use the mouse, such as `less` and `man`, the wheel scrolls the program, as it would in your terminal. Copying uses your terminal's clipboard support (OSC 52, which Windows Terminal has) and, on your own computer, `wl-copy`, `xclip`, `xsel` or `pbcopy` if one is installed. To turn the mouse off and leave it to your terminal, set `DRAWER_NO_MOUSE=1`.
 
 ## Tailscale
 
@@ -159,7 +167,7 @@ drawer is built so it never has to be trusted with your secrets.
 
 - **Your OpenSSH does the connecting.** drawer runs your system `ssh` client, so host keys are checked against `~/.ssh/known_hosts`. New fingerprints are shown for you to confirm, a changed host key makes ssh refuse to connect, and keys, `ssh-agent`, `ProxyJump` and `Match` blocks all behave exactly as they do in plain `ssh`. drawer has no option to skip these checks.
 - **Passwords never touch drawer.** You type them into ssh's own prompt. drawer never reads, stores or logs them.
-- **Private connection sharing.** The file browser shares the shell's connection through an OpenSSH control socket in a private folder (`$XDG_RUNTIME_DIR/drawer`, mode `0700`, ownership checked). It runs in `BatchMode`, so it can never prompt you.
+- **Private connection sharing.** The file browser shares the shell's connection through an OpenSSH control socket in a private folder (`$XDG_RUNTIME_DIR/drawer`, mode `0700`, ownership checked). It runs in `BatchMode`, so it can never prompt you. On Windows, where OpenSSH has no control sockets, it opens its own connection, still in `BatchMode`.
 - **Safe transfers:**
   - Remote file names are cleaned up before they touch your disk (no `..`, `/` or control characters).
   - Nothing is ever overwritten; you get `name (1).ext` instead.
@@ -200,7 +208,7 @@ curl -fsSL https://nakulv.com/drawer/install.sh | sh
 drawer --version
 ```
 
-To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.3.1`. If you installed with Cargo, run `cargo install --locked --force --git https://github.com/nvrma/drawer`. Quit drawer before updating; open sessions close when it quits. See the [release notes](https://nakulv.com/drawer/releases/) for what's new.
+On Windows, run the PowerShell command again. To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.4.0`. If you installed with Cargo, run `cargo install --locked --force --git https://github.com/nvrma/drawer`. Quit drawer before updating; open sessions close when it quits. See the [release notes](https://nakulv.com/drawer/releases/) for what's new.
 
 ## FAQ
 
@@ -214,7 +222,7 @@ To pin a version, set `DRAWER_VERSION`, for example `DRAWER_VERSION=v0.3.1`. If 
 
 **A Tailscale machine is missing.** Press `.` to show offline machines and other people's. If it's still missing, check that it's in the output of `tailscale status` on this computer.
 
-**Does it work on Windows?** Not yet. drawer targets Linux and macOS; it may work under WSL.
+**Does it work on Windows?** Yes, since 0.4.0, on Windows 10 and 11 with the OpenSSH client that comes with Windows. Use Windows Terminal. Windows' OpenSSH can't share one connection between programs, so the file browser and port forwards each log in again on their own, without prompting. That works with an SSH key or ssh-agent; with only a password, the shell works and the files pane asks for a key. Press `K` on a connected machine to copy a command that adds your key, and paste it into the shell. drawer also works inside WSL like on Linux.
 
 **Can I use it with a jump host or ssh-agent?** Yes. drawer runs your real `ssh`, so anything in your config works.
 

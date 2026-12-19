@@ -1,7 +1,7 @@
 //! Remote file browsing and downloads over SFTP, multiplexed through the
 //! already-authenticated OpenSSH control connection (no second login).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,16 +76,45 @@ pub async fn locate(sftp: &SftpSession, path: &str) -> Result<(String, Option<St
     Ok((parent(path), path.rsplit('/').next().map(str::to_string)))
 }
 
+/// `ssh` for a side job on a session: through its control socket where there
+/// is one, else (Windows) a connection of its own. `BatchMode` means it never
+/// prompts: it fails instead of asking.
+fn side_ssh(control_path: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.args(crate::hosts::base_args());
+    if crate::session::SHARED {
+        cmd.arg("-o").arg("ControlMaster=no").arg("-o").arg(format!("ControlPath={}", control_path.display()));
+    }
+    cmd.args(["-o", "BatchMode=yes"]);
+    quiet(&mut cmd);
+    cmd
+}
+
+/// No console window flashes up for a side job on Windows.
+fn quiet(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let _ = cmd;
+}
+
+/// Without a shared connection, a side job needs a key: say so plainly.
+fn needs_key(e: anyhow::Error) -> anyhow::Error {
+    if crate::session::SHARED {
+        e
+    } else {
+        e.context("on Windows the file browser opens its own connection, which needs an SSH key this machine accepts (K copies a command that adds yours)")
+    }
+}
+
 /// Open an SFTP subsystem through the control socket. `BatchMode` guarantees
 /// this never prompts: if the master is gone it fails instead of asking.
 pub async fn connect(dest: &str, control_path: &Path) -> Result<(Arc<SftpSession>, String)> {
-    let mut child = tokio::process::Command::new("ssh")
-        .args(crate::hosts::base_args())
-        .arg("-o")
-        .arg("ControlMaster=no")
-        .arg("-o")
-        .arg(format!("ControlPath={}", control_path.display()))
-        .args(["-o", "BatchMode=yes", "-T", "-s", "--", dest, "sftp"])
+    connect_sftp(dest, control_path).await.map_err(needs_key)
+}
+
+async fn connect_sftp(dest: &str, control_path: &Path) -> Result<(Arc<SftpSession>, String)> {
+    let mut child = side_ssh(control_path)
+        .args(["-T", "-s", "--", dest, "sftp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -358,9 +387,74 @@ fn port_free(port: u16) -> Result<()> {
     }
 }
 
+/// Forwards on Windows: one `ssh -N` each, by session and forward.
+type Running = std::collections::HashMap<(PathBuf, String), tokio::process::Child>;
+
+fn running() -> &'static std::sync::Mutex<Running> {
+    static RUNNING: std::sync::OnceLock<std::sync::Mutex<Running>> = std::sync::OnceLock::new();
+    RUNNING.get_or_init(Default::default)
+}
+
+/// Stop every forward a session started (Windows; elsewhere they end with
+/// the session's own connection).
+pub fn end_forwards(control_path: &Path) {
+    if let Ok(mut all) = running().lock() {
+        all.retain(|(p, _), child| {
+            if p == control_path {
+                let _ = child.start_kill();
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// A forward as its own `ssh -N` (Windows, where there's no control socket).
+async fn forward_alone(dest: &str, control_path: &Path, fwd: &Forward, cancel: bool) -> Result<()> {
+    let [flag, spec] = fwd.args();
+    let key = (control_path.to_path_buf(), format!("{flag} {spec}"));
+    if cancel {
+        if let Some(mut child) = running().lock().ok().and_then(|mut all| all.remove(&key)) {
+            let _ = child.start_kill();
+        }
+        return Ok(());
+    }
+    port_free(fwd.port())?;
+    let mut child = side_ssh(control_path)
+        .args(["-N", "-o", "ExitOnForwardFailure=yes", flag.as_str(), spec.as_str(), "--", dest])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not start ssh")?;
+    // A forward that's still up after a few seconds has logged in and bound.
+    match tokio::time::timeout(Duration::from_secs(4), child.wait()).await {
+        Err(_) => {
+            if let Ok(mut all) = running().lock() {
+                all.insert(key, child);
+            }
+            Ok(())
+        }
+        Ok(_) => {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = e.read_to_string(&mut err).await;
+            }
+            let line = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("ssh ended").trim().to_string();
+            Err(needs_key(anyhow::anyhow!("{line}")))
+        }
+    }
+}
+
 /// Add (`cancel == false`) or remove a forward on the session's existing
 /// connection with `ssh -O forward|cancel`. No new login.
 pub async fn forward(dest: &str, control_path: &Path, fwd: &Forward, cancel: bool) -> Result<()> {
+    if !crate::session::SHARED {
+        return forward_alone(dest, control_path, fwd, cancel).await;
+    }
     // Check the local port first: if ssh's own bind fails, the master prints
     // the error into the shell pane.
     if !cancel {
@@ -404,6 +498,19 @@ pub async fn forward(dest: &str, control_path: &Path, fwd: &Forward, cancel: boo
 /// shell code. Prints `added` or `present`.
 const INSTALL_KEY_SCRIPT: &str = r#"umask 077; d="$HOME/.ssh"; f="$d/authorized_keys"; mkdir -p "$d" && touch "$f" && IFS= read -r k && if grep -qxF -- "$k" "$f"; then echo present; else if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi; printf '%s\n' "$k" >> "$f" && echo added; fi"#;
 
+/// A command that adds `pubkey` to authorized_keys, to paste into a shell on
+/// the machine (Windows, where drawer can't add it over the session). The key
+/// is quoted for sh, so nothing in it runs.
+pub fn install_key_command(pubkey: &str) -> Option<String> {
+    if !valid_pubkey(pubkey) {
+        return None;
+    }
+    let quoted = pubkey.trim().replace('\'', "'\\''");
+    Some(format!(
+        "umask 077; mkdir -p ~/.ssh && grep -qxF '{quoted}' ~/.ssh/authorized_keys 2>/dev/null || echo '{quoted}' >> ~/.ssh/authorized_keys"
+    ))
+}
+
 /// A public key line safe to send: one line, known type, printable.
 pub fn valid_pubkey(line: &str) -> bool {
     let l = line.trim();
@@ -417,13 +524,8 @@ pub async fn install_key(dest: &str, control_path: &Path, pubkey: &str) -> Resul
     if !valid_pubkey(pubkey) {
         anyhow::bail!("that doesn't look like an SSH public key");
     }
-    let mut child = tokio::process::Command::new("ssh")
-        .args(crate::hosts::base_args())
-        .arg("-o")
-        .arg("ControlMaster=no")
-        .arg("-o")
-        .arg(format!("ControlPath={}", control_path.display()))
-        .args(["-o", "BatchMode=yes", "-T", "--", dest, INSTALL_KEY_SCRIPT])
+    let mut child = side_ssh(control_path)
+        .args(["-T", "--", dest, INSTALL_KEY_SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -450,6 +552,14 @@ pub async fn install_key(dest: &str, control_path: &Path, pubkey: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_command_quotes_the_key() {
+        assert_eq!(install_key_command("not a key"), None);
+        let cmd = install_key_command("ssh-ed25519 AAAAC3 nv's laptop").unwrap();
+        assert!(cmd.contains("'ssh-ed25519 AAAAC3 nv'\\''s laptop'"), "{cmd}");
+        assert!(cmd.starts_with("umask 077; mkdir -p ~/.ssh"));
+    }
 
     #[test]
     fn paths() {
