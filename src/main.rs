@@ -80,5 +80,9 @@ async fn main() -> anyhow::Result<()> {
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     // Says nothing if it fails: the window may be gone.
     let _ = ratatui::try_restore();
+    // Terminal's own clean-up prints when it can't, which aborts if the window
+    // is gone: put the cursor back here, and leave the rest.
+    let _ = terminal.show_cursor();
+    std::mem::forget(terminal);
     result
 }
