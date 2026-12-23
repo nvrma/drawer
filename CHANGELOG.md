@@ -2,6 +2,21 @@
 
 All notable changes to drawer are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- **The shell pane could die** when you made the window narrower while an emoji or other wide character was on screen. The terminal inside drawer is a newer one now, and it's drawn directly.
+- **Large files failed on slow connections** with "read failed: Timeout". Downloads and uploads now take the time they need, and fail only when the machine stops answering.
+- **Programs that ask the terminal a question get an answer**, such as where the cursor is or what kind of terminal this is. Some shells and editors waited, or fell back to fewer features, because drawer never replied.
+- **Quitting during a transfer left half of it behind.** A half-copied folder looked just like a whole one. drawer now clears it away when you quit, when you close the window, and when the connection drops.
+- Cancel works right away when a connection has stalled.
+- Two drawer windows can download the same file at once. Before, the second one failed and took the first one's file with it.
+- Copies keep their permissions, as `scp` does: scripts stay executable, and a private file stays private.
+- Machines with a `RemoteCommand` in your ssh config get their file browser, port forwards and `K`.
+- `K` works on accounts whose shell is fish or csh.
+- `Host web # the big one` lists one machine, not five: comments in your ssh config are read as `ssh` reads them, and editing a machine keeps them.
+- `r` in the files pane reconnects when its connection was lost, and goes back to the folder you were in.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
@@ -90,6 +105,8 @@ First release.
 - Uses the terminal's own colour palette, so it follows your theme.
 - One-line installer with checksum verification and prebuilt binaries for Linux and macOS (x86_64 and ARM64).
 
+[0.4.1]: https://github.com/nvrma/drawer/releases/tag/v0.4.1
+[0.4.0]: https://github.com/nvrma/drawer/releases/tag/v0.4.0
 [0.3.1]: https://github.com/nvrma/drawer/releases/tag/v0.3.1
 [0.3.0]: https://github.com/nvrma/drawer/releases/tag/v0.3.0
 [0.2.0]: https://github.com/nvrma/drawer/releases/tag/v0.2.0

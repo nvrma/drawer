@@ -1,3 +1,4 @@
+mod answers;
 mod app;
 mod clipboard;
 mod configedit;
@@ -77,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     }
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
+    // Says nothing if it fails: the window may be gone.
+    let _ = ratatui::try_restore();
     result
 }

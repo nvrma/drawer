@@ -37,6 +37,7 @@ Add `DRAWER_NO_TAILSCALE=1` to leave out your tailnet. To try other tailnets, pu
 | `src/clipboard.rs` | copying to the clipboard (OSC 52 and native tools) |
 | `src/onboarding.rs` | the welcome tour |
 | `src/session.rs` | the `ssh` process in a pseudo-terminal, acting as control master |
+| `src/answers.rs` | replies to programs that ask the terminal about itself |
 | `src/remote.rs` | SFTP over the control socket, file actions, port forwards, key install |
 | `src/transfer.rs` | downloads and uploads |
 | `src/configedit.rs` | safe edits to ssh config files |

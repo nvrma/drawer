@@ -159,7 +159,7 @@ fn breaks_word(s: &str) -> bool {
 
 /// Column span of the word under (row, col), inclusive, or None on a blank.
 pub fn word_at(screen: &vt100::Screen, row: u16, col: u16) -> Option<(u16, u16)> {
-    let (_, cols) = screen.size();
+    let cols = screen.size().1.get();
     let at = |c: u16| screen.cell(row, c).map(|cell| cell.contents().to_string()).unwrap_or_default();
     let is_word = |c: u16| {
         let cell = screen.cell(row, c);
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn selection_text_and_words() {
-        let mut p = vt100::Parser::new(4, 40, 0);
+        let mut p = crate::session::emulator(4, 40);
         p.process(b"nv@pi:~$ ls /etc/nginx   \r\nsites-enabled  (conf)\r\n");
         let s = p.screen();
         let sel = Selection { alias: "pi".into(), anchor: (1, 4), head: (0, 3), dragging: false };

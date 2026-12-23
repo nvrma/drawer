@@ -16,7 +16,7 @@ use ratatui::DefaultTerminal;
 use ratatui::layout::{Position, Rect};
 use russh_sftp::client::SftpSession;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::clipboard;
 use crate::configedit::{self, HostSpec};
@@ -942,10 +942,19 @@ impl App {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    /// Stop everything. Transfers get a moment to clear away what they hadn't
+    /// finished: half a folder looks just like a whole one.
+    async fn shutdown(&mut self, rx: &mut UnboundedReceiver<Msg>) {
         for t in &self.transfers {
             t.cancel.store(true, Ordering::Relaxed);
         }
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while !self.transfers.is_empty() {
+                let Some(msg) = rx.recv().await else { break };
+                self.on_msg(msg);
+            }
+        })
+        .await;
         for (_, mut s) in self.sessions.drain() {
             s.kill();
         }
@@ -1063,8 +1072,10 @@ impl App {
                 s.sftp_starting = false;
                 s.files.sftp = Some(sftp);
                 s.files.home = home.clone();
+                // A browser that had to reconnect picks up where it was.
+                let dir = if s.files.cwd.is_empty() { home } else { s.files.cwd.clone() };
                 let alias = s.alias.clone();
-                self.list_dir(&alias, home);
+                self.list_dir(&alias, dir);
             }
             Msg::SftpFailed { session, error } => {
                 let Some(s) = self.session_by_id(session) else { return };
@@ -1093,7 +1104,12 @@ impl App {
                     }
                     Err(e) => {
                         f.came_from = None;
-                        f.error = Some(e);
+                        // Its connection is gone: r opens a new one.
+                        let gone = remote::hung_up(&e);
+                        if gone {
+                            f.sftp = None;
+                        }
+                        f.error = Some(if gone { "the connection closed".into() } else { e });
                     }
                 }
             }
@@ -2567,7 +2583,18 @@ pub async fn run(terminal: &mut DefaultTerminal, welcome: bool) -> anyhow::Resul
     let mut app = App::new(tx, welcome);
     app.load_hosts();
     app.poll_tailnet();
+    let result = event_loop(terminal, &mut app, &mut rx).await;
+    app.shutdown(&mut rx).await;
+    result
+}
 
+async fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    rx: &mut UnboundedReceiver<Msg>,
+) -> anyhow::Result<()> {
+    let stop = told_to_stop();
+    tokio::pin!(stop);
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2579,21 +2606,22 @@ pub async fn run(terminal: &mut DefaultTerminal, welcome: bool) -> anyhow::Resul
         if dirty && last_draw.elapsed() >= frame {
             terminal.draw(|f| {
                 app.apply_area(f.area());
-                ui::draw(f, &app);
+                ui::draw(f, app);
             })?;
             last_draw = Instant::now();
             dirty = false;
         }
         if app.quit {
-            break;
+            return Ok(());
         }
         let next_frame = tokio::time::Instant::from_std(last_draw + frame);
         tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(ev)) => { if app.on_event(ev) { dirty = true; } }
                 Some(Err(e)) => return Err(e.into()),
-                None => break,
+                None => return Ok(()),
             },
+            _ = &mut stop => return Ok(()),
             Some(msg) = rx.recv() => {
                 app.on_msg(msg);
                 while let Ok(m) = rx.try_recv() { app.on_msg(m); }
@@ -2603,8 +2631,27 @@ pub async fn run(terminal: &mut DefaultTerminal, welcome: bool) -> anyhow::Resul
             _ = tokio::time::sleep_until(next_frame), if dirty => {}
         }
     }
-    app.shutdown();
-    Ok(())
+}
+
+/// Waits until the terminal window closes, or something asks drawer to end.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut closed), Ok(mut end)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) {
+            tokio::select! {
+                _ = closed.recv() => {}
+                _ = end.recv() => {}
+            }
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(mut closed) = tokio::signal::windows::ctrl_close() {
+        closed.recv().await;
+        return;
+    }
+    std::future::pending().await
 }
 
 /// A user name ssh will take as one: what the config editor allows too.

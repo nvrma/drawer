@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::hosts::{split_kv, words};
+use crate::hosts::{comment, split_kv, words};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostSpec {
@@ -154,6 +154,19 @@ pub fn is_shared(file: &Path, alias: &str) -> bool {
 
 // ------------------------------------------------------- pure transforms
 
+/// `line` with its value replaced: same indentation, same comment after it,
+/// and left exactly as it was when the value hasn't changed.
+fn with_value(line: &str, key: &str, value: &str) -> String {
+    if words(split_kv(line).map_or("", |(_, v)| v)) == [value] {
+        return line.to_string();
+    }
+    let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+    match comment(line) {
+        "" => format!("{indent}{key} {value}"),
+        c => format!("{indent}{key} {value} {c}"),
+    }
+}
+
 fn render_block(spec: &HostSpec) -> Vec<String> {
     let mut out = vec![format!("Host {}", spec.alias)];
     for (k, v) in spec.directives() {
@@ -212,8 +225,7 @@ pub fn edit_in(text: &str, old_alias: &str, spec: &HostSpec) -> Result<String> {
     if spec.alias != old_alias && find_block(&lines, &spec.alias).is_some() {
         bail!("A machine named {} already exists", spec.alias);
     }
-    let indent: String = lines[start].chars().take_while(|c| c.is_whitespace()).collect();
-    lines[start] = format!("{indent}Host {}", spec.alias);
+    lines[start] = with_value(&lines[start], "Host", &spec.alias);
 
     let wanted: Vec<(&str, Option<&str>)> = vec![
         ("HostName", Some(spec.hostname.as_str())),
@@ -233,8 +245,7 @@ pub fn edit_in(text: &str, old_alias: &str, spec: &HostSpec) -> Result<String> {
             (start + 1..end).filter(|&i| split_kv(&lines[i]).is_some_and(|(k, _)| k == lk)).collect();
         match (found.first(), value) {
             (Some(&i), Some(v)) => {
-                let ind: String = lines[i].chars().take_while(|c| c.is_whitespace()).collect();
-                lines[i] = format!("{ind}{key} {v}");
+                lines[i] = with_value(&lines[i], key, v);
                 // Drop duplicates of single-valued keys (IdentityFile may repeat).
                 if key != "IdentityFile" {
                     for &j in found[1..].iter().rev() {
@@ -268,13 +279,12 @@ pub fn delete_in(text: &str, alias: &str) -> Result<String> {
     let (start, end) = find_block(&lines, alias).ok_or_else(|| anyhow!("{alias} not found"))?;
     let pats = host_patterns(&lines[start]).unwrap_or_default();
     if pats.len() > 1 {
-        let indent: String = lines[start].chars().take_while(|c| c.is_whitespace()).collect();
         let rest: Vec<String> = pats
             .into_iter()
             .filter(|p| p != alias)
             .map(|p| if p.contains(' ') { format!("\"{p}\"") } else { p })
             .collect();
-        lines[start] = format!("{indent}Host {}", rest.join(" "));
+        lines[start] = with_value(&lines[start], "Host", &rest.join(" "));
     } else {
         lines.drain(start..end);
         // Collapse the blank lines left at the seam.
@@ -476,6 +486,21 @@ Host *.lan
         assert!(edit_in(SAMPLE, "nas", &spec("nas", "x")).is_err());
         // rename onto an existing alias refused
         assert!(edit_in(SAMPLE, "pi", &spec("nas", "x")).is_err());
+    }
+
+    #[test]
+    fn comments_after_a_value_are_kept() {
+        let text =
+            "Host nas # the big one\n    HostName 10.0.0.2 # office\n    Port 22 # as is\nHost a b # two\n    User x\n";
+        let mut s = spec("nas", "10.0.0.3");
+        s.port = "22".into();
+        let out = edit_in(text, "nas", &s).unwrap();
+        assert!(
+            out.starts_with("Host nas # the big one\n    HostName 10.0.0.3 # office\n    Port 22 # as is\n"),
+            "{out}"
+        );
+        let out = delete_in(text, "a").unwrap();
+        assert!(out.contains("Host b # two\n    User x\n"), "{out}");
     }
 
     #[test]
