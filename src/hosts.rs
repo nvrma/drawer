@@ -112,13 +112,16 @@ pub(crate) fn split_kv(line: &str) -> Option<(String, &str)> {
     Some((key, rest.trim()))
 }
 
-/// Split a config value into words, honouring double quotes.
+/// Split a config value into words, honouring double quotes. Like ssh, a `#`
+/// that starts a word begins a comment: `Host nas # the big one` is one
+/// machine.
 pub(crate) fn words(v: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
     for c in v.chars() {
         match c {
+            '#' if !quoted && cur.is_empty() => break,
             '"' => quoted = !quoted,
             c if c.is_whitespace() && !quoted => {
                 if !cur.is_empty() {
@@ -132,6 +135,20 @@ pub(crate) fn words(v: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// The comment at the end of a line, with its `#`, or nothing.
+pub(crate) fn comment(line: &str) -> &str {
+    let (mut quoted, mut start) = (false, false);
+    for (i, c) in line.char_indices() {
+        match c {
+            '#' if !quoted && start => return line[i..].trim_end(),
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+        start = c.is_whitespace();
+    }
+    ""
 }
 
 pub(crate) fn expand(pattern: &str, ssh_dir: &Path) -> PathBuf {
@@ -158,8 +175,9 @@ pub(crate) fn parse_file(
     if !seen_files.insert(canon) {
         return;
     }
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    for line in text.lines() {
+    // A stray byte in a comment shouldn't hide every machine in the file.
+    let Ok(bytes) = std::fs::read(path) else { return };
+    for line in String::from_utf8_lossy(&bytes).lines() {
         let Some((key, value)) = split_kv(line) else { continue };
         match key.as_str() {
             "host" => {
@@ -262,6 +280,20 @@ mod tests {
         let names: Vec<_> = out.iter().map(|(a, _)| a.as_str()).collect();
         assert_eq!(names, vec!["pi", "nas", "web box", "router"]);
         assert!(out[0].1.ends_with("config.d/lab.conf"));
+    }
+
+    #[test]
+    fn comments_after_a_host_are_not_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("config"), b"# caf\xe9\nHost nas # the big one\nHost web db #lab\nHost c#1 \"d # e\"\n")
+            .unwrap();
+        let mut out = Vec::new();
+        parse_file(&d.join("config"), d, 0, &mut HashSet::new(), &mut out);
+        let names: Vec<_> = out.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(names, ["nas", "web", "db", "c#1", "d # e"]);
+        assert_eq!(comment("Host nas # the big one "), "# the big one");
+        assert_eq!(comment("Host c#1 \"d # e\""), "");
     }
 
     #[test]

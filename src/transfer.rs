@@ -7,6 +7,8 @@
 //!   be steered outside the folder you picked.
 //! - Every remote name is sanitized before it touches the local disk.
 //! - Cancel or failure removes what this transfer created.
+//! - A file keeps who may read and run it, like `scp`: a script still runs, a
+//!   private key stays private. The umask on the receiving side still applies.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::download::{self, numbered};
@@ -56,6 +58,31 @@ impl Reporter {
     }
 }
 
+/// Wait for `io`, or for the transfer to be cancelled: a stalled connection
+/// can take minutes to give up, and cancel shouldn't.
+async fn or_cancelled<T>(cancel: &AtomicBool, io: impl Future<Output = std::io::Result<T>>) -> Result<T> {
+    tokio::pin!(io);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), &mut io).await {
+            Ok(done) => return done.map_err(plain),
+            Err(_) if cancel.load(Ordering::Relaxed) => bail!("Cancelled"),
+            Err(_) => {}
+        }
+    }
+}
+
+/// The SFTP client's own words for a connection that went away, in ours.
+fn plain(e: std::io::Error) -> anyhow::Error {
+    let text = e.to_string();
+    if text == "Timeout" {
+        anyhow::anyhow!("the machine stopped answering")
+    } else if remote::hung_up(&text) {
+        anyhow::anyhow!("the connection closed")
+    } else {
+        e.into()
+    }
+}
+
 fn finish(report: &Reporter, result: Result<String>) {
     (report.f)(Progress::Done(result.map_err(|e| format!("{e:#}"))));
 }
@@ -71,6 +98,13 @@ struct RemoteItem {
     /// Sanitized path components below the root.
     rel: Vec<String>,
     size: u64,
+    /// Permission bits, for files.
+    mode: Option<u32>,
+}
+
+/// The permission bits a copy is created with, before the umask.
+fn new_mode(mode: Option<u32>) -> u32 {
+    mode.map_or(0o666, |m| m & 0o777)
 }
 
 /// Walk a remote folder. Directories come back with `size == u64::MAX`.
@@ -92,10 +126,11 @@ async fn walk_remote(sftp: &SftpSession, root: &str, skipped: &mut usize) -> Res
             r.push(download::sanitize(&name));
             let path = remote::join(&dir, &name);
             if ft.is_dir() {
-                out.push(RemoteItem { remote: path.clone(), rel: r.clone(), size: u64::MAX });
+                out.push(RemoteItem { remote: path.clone(), rel: r.clone(), size: u64::MAX, mode: None });
                 stack.push((path, r));
             } else if ft.is_file() {
-                out.push(RemoteItem { remote: path, rel: r, size: e.metadata().size.unwrap_or(0) });
+                let md = e.metadata();
+                out.push(RemoteItem { remote: path, rel: r, size: md.size.unwrap_or(0), mode: md.permissions });
             } else {
                 *skipped += 1; // symlinks, sockets, devices
             }
@@ -120,17 +155,24 @@ fn claim_local_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     bail!("too many folders named {name}")
 }
 
-async fn copy_remote_to(sftp: &SftpSession, remote: &str, local: &Path, label: &str, rep: &mut Reporter) -> Result<()> {
+async fn copy_remote_to(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    mode: Option<u32>,
+    label: &str,
+    rep: &mut Reporter,
+) -> Result<()> {
     let mut src = sftp.open(remote.to_string()).await.with_context(|| format!("cannot open {remote}"))?;
-    let mut dst = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(local)
-        .await
-        .with_context(|| format!("cannot create {}", local.display()))?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(new_mode(mode));
+    let _ = mode;
+    let mut dst = opts.open(local).await.with_context(|| format!("cannot create {}", local.display()))?;
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = src.read(&mut buf).await.context("read failed")?;
+        let n = or_cancelled(&rep.cancel, src.read(&mut buf)).await?;
         if n == 0 {
             break;
         }
@@ -157,10 +199,12 @@ pub async fn download(
     let result = async {
         tokio::fs::create_dir_all(&dest_dir).await.context("cannot create Downloads folder")?;
         if !is_dir {
-            let part = download::part_path(&dest_dir, &name, id);
+            let part = dest_dir.join(download::part_name(&name, id));
             let r = async {
-                rep.total = sftp.metadata(remote_path.clone()).await.ok().and_then(|m| m.size).unwrap_or(0);
-                copy_remote_to(&sftp, &remote_path, &part, &name, &mut rep).await?;
+                let md = sftp.metadata(remote_path.clone()).await.ok();
+                rep.total = md.as_ref().and_then(|m| m.size).unwrap_or(0);
+                let mode = md.and_then(|m| m.permissions);
+                copy_remote_to(&sftp, &remote_path, &part, mode, &name, &mut rep).await?;
                 rep.tick(0, &name, true)?;
                 Ok::<_, anyhow::Error>(download::finalize(&part, &dest_dir, &name)?)
             }
@@ -192,7 +236,7 @@ pub async fn download(
                 let base = local.file_name().unwrap_or_default().to_string_lossy().to_string();
                 let parent = local.parent().unwrap_or(&root).to_path_buf();
                 let target = download::preview_target(&parent, &base);
-                copy_remote_to(&sftp, &it.remote, &target, &it.rel.join("/"), &mut rep).await?;
+                copy_remote_to(&sftp, &it.remote, &target, it.mode, &it.rel.join("/"), &mut rep).await?;
             }
             rep.tick(0, "", true)?;
             Ok::<_, anyhow::Error>(())
@@ -255,10 +299,26 @@ fn walk_local(root: &Path, skipped: &mut usize) -> Result<Vec<LocalItem>> {
     Ok(out)
 }
 
+/// What a new remote file is created with.
+fn new_file(local: &std::fs::Metadata) -> FileAttributes {
+    #[cfg(unix)]
+    let mode = Some(std::os::unix::fs::PermissionsExt::mode(&local.permissions()));
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = local;
+        None
+    };
+    FileAttributes { permissions: Some(new_mode(mode)), ..FileAttributes::empty() }
+}
+
 async fn copy_local_to(sftp: &SftpSession, local: &Path, remote: &str, label: &str, rep: &mut Reporter) -> Result<()> {
     let mut src = tokio::fs::File::open(local).await.with_context(|| format!("cannot open {}", local.display()))?;
     let mut dst = sftp
-        .open_with_flags(remote.to_string(), OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE)
+        .open_with_flags_and_attributes(
+            remote.to_string(),
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            new_file(&src.metadata().await?),
+        )
         .await
         .with_context(|| format!("cannot create {remote}"))?;
     let mut buf = vec![0u8; 256 * 1024];
@@ -267,11 +327,11 @@ async fn copy_local_to(sftp: &SftpSession, local: &Path, remote: &str, label: &s
         if n == 0 {
             break;
         }
-        dst.write_all(&buf[..n]).await.context("upload failed")?;
+        or_cancelled(&rep.cancel, dst.write_all(&buf[..n])).await?;
         rep.tick(n as u64, label, false)?;
     }
-    dst.flush().await.context("upload failed")?;
-    dst.close().await.context("upload failed")?;
+    or_cancelled(&rep.cancel, dst.flush()).await?;
+    or_cancelled(&rep.cancel, dst.close()).await?;
     Ok(())
 }
 
@@ -296,7 +356,7 @@ pub async fn upload(
 
         if md.is_file() {
             rep.total = md.len();
-            let part = remote::join(&remote_dir, &format!(".{name}.{id}.drawer-part"));
+            let part = remote::join(&remote_dir, &download::part_name(&name, id));
             let r = async {
                 copy_local_to(&sftp, &local, &part, &name, &mut rep).await?;
                 rep.tick(0, &name, true)?;
@@ -306,8 +366,11 @@ pub async fn upload(
                     if sftp.try_exists(target.clone()).await.unwrap_or(false) {
                         continue;
                     }
-                    if sftp.rename(part.clone(), target.clone()).await.is_ok() {
-                        return Ok(target);
+                    match sftp.rename(part.clone(), target.clone()).await {
+                        Ok(()) => return Ok(target),
+                        // Taken since we looked, or a link to nowhere: next name.
+                        Err(_) if sftp.symlink_metadata(target.clone()).await.is_ok() => continue,
+                        Err(e) => bail!("cannot name the uploaded file {name}: {e}"),
                     }
                 }
                 bail!("could not find a free name for {name}")
@@ -394,6 +457,33 @@ mod tests {
         let b = claim_local_dir(t.path(), "logs").unwrap();
         assert_eq!(a, t.path().join("logs"));
         assert_eq!(b, t.path().join("logs (1)"));
+    }
+
+    #[test]
+    fn copies_keep_plain_permissions_only() {
+        assert_eq!(new_mode(Some(0o100600)), 0o600);
+        assert_eq!(new_mode(Some(0o100755)), 0o755);
+        // Set-user-ID and the like stay behind.
+        assert_eq!(new_mode(Some(0o104755)), 0o755);
+        assert_eq!(new_mode(None), 0o666);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_ends_a_stalled_wait() {
+        let stalled = || std::future::pending::<std::io::Result<()>>();
+        let going = AtomicBool::new(false);
+        assert!(tokio::time::timeout(Duration::from_secs(60), or_cancelled(&going, stalled())).await.is_err());
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(or_cancelled(&cancelled, stalled()).await.unwrap_err().to_string(), "Cancelled");
+        assert_eq!(or_cancelled(&cancelled, async { Ok(1) }).await.unwrap(), 1);
+    }
+
+    #[test]
+    fn lost_connections_are_said_plainly() {
+        let said = |e: &str| plain(std::io::Error::other(e.to_string())).to_string();
+        assert_eq!(said("Timeout"), "the machine stopped answering");
+        assert_eq!(said("session closed"), "the connection closed");
+        assert_eq!(said("No space left on device"), "No space left on device");
     }
 
     #[cfg(unix)]

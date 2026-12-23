@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -17,10 +18,22 @@ use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use russh_sftp::client::SftpSession;
 
+use crate::answers::Answers;
 use crate::input::Input;
 use crate::remote::{Entry, Forward};
 
 pub const SCROLLBACK: usize = 5000;
+
+/// The terminal inside the shell pane.
+pub type Emulator = vt100::Parser<Answers>;
+
+fn cells(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+}
+
+pub fn emulator(rows: u16, cols: u16) -> Emulator {
+    vt100::Parser::new_with_callbacks(cells(rows), cells(cols), SCROLLBACK, Answers::default())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
@@ -132,8 +145,8 @@ pub struct Session {
     /// What `ssh` was told to connect to: the alias, or a tailnet name.
     pub dest: String,
     pub started: Instant,
-    pub parser: Arc<Mutex<vt100::Parser>>,
-    writer: Box<dyn Write + Send>,
+    pub parser: Arc<Mutex<Emulator>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     pub control_path: PathBuf,
@@ -221,10 +234,11 @@ impl Session {
         let child = pair.slave.spawn_command(cmd).context("cannot start ssh (is OpenSSH installed?)")?;
         drop(pair.slave);
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
+        let parser = Arc::new(Mutex::new(emulator(rows, cols)));
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
         let p = Arc::clone(&parser);
+        let w = Arc::clone(&writer);
         let quiet_since = Arc::new(Mutex::new(Instant::now()));
         let q = Arc::clone(&quiet_since);
         std::thread::Builder::new().name(format!("pty-{id}")).spawn(move || {
@@ -233,8 +247,17 @@ impl Session {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let mut replies = Vec::new();
                         if let Ok(mut parser) = p.lock() {
                             parser.process(&buf[..n]);
+                            replies = parser.callbacks_mut().take();
+                        }
+                        // Sent once the parser is free again, so a slow
+                        // connection can't hold up drawing.
+                        if !replies.is_empty()
+                            && let Ok(mut w) = w.lock()
+                        {
+                            let _ = w.write_all(&replies).and_then(|_| w.flush());
                         }
                         if let Ok(mut t) = q.lock() {
                             *t = Instant::now();
@@ -283,8 +306,9 @@ impl Session {
         if self.scrollback() != 0 {
             self.set_scroll(0);
         }
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(bytes).and_then(|_| w.flush());
+        }
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -295,7 +319,7 @@ impl Session {
         self.size = (rows, cols);
         let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         if let Ok(mut p) = self.parser.lock() {
-            p.screen_mut().set_size(rows, cols);
+            p.set_size(cells(rows), cells(cols));
         }
     }
 
@@ -421,6 +445,30 @@ mod tests {
         assert!(signed_in("Welcome to Ubuntu 24.04\n\nnv@box:~$ "));
         assert!(signed_in("Last login: Fri Dec 19\n[nv@box ~]# "));
     }
+
+    /// The pane narrows while something prints: an emoji cut in half at the
+    /// edge used to end the session, and the app's screen with it.
+    #[test]
+    fn narrowing_through_a_wide_character_is_fine() {
+        let mut p = emulator(5, 12);
+        p.process("0123456789🚀".as_bytes());
+        p.set_size(cells(5), cells(11));
+        p.process(b"\r0123456789abc");
+        assert!(p.screen().contents().starts_with("0123456789abc"), "{:?}", p.screen().contents());
+    }
+
+    /// Lines pushed out by a shorter pane go to the scrollback, not away.
+    #[test]
+    fn a_shorter_pane_keeps_its_lines() {
+        let mut p = emulator(10, 20);
+        for i in 0..9 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        p.set_size(cells(4), cells(20));
+        p.screen_mut().set_scrollback(usize::MAX);
+        assert!(p.screen().contents().starts_with("line 0\n"), "{:?}", p.screen().contents());
+    }
+
     use crate::remote::Kind;
 
     fn e(name: &str, kind: Kind, size: u64, mtime: i64) -> Entry {

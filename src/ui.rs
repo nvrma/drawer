@@ -10,7 +10,6 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget, Wrap};
-use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
@@ -683,22 +682,8 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
     };
     if let Ok(parser) = s.parser.lock() {
         let screen = parser.screen();
-        let mut cursor = Cursor::default();
-        cursor.hide();
-        f.render_widget(PseudoTerminal::new(screen).cursor(cursor), inner);
-        // Terminal default colours become the pane's.
         let buf = f.buffer_mut();
-        for y in inner.top()..inner.bottom() {
-            for x in inner.left()..inner.right() {
-                let c = &mut buf[(x, y)];
-                if c.bg == Color::Reset {
-                    c.set_bg(PANEL);
-                }
-                if c.fg == Color::Reset {
-                    c.set_fg(IVORY);
-                }
-            }
-        }
+        shell_cells(buf, inner, screen);
         // Mouse selection: the theme's selection grey under default text.
         if let Some(sel) = app.selection.as_ref().filter(|sel| sel.alias == s.alias) {
             for row in 0..inner.height {
@@ -751,6 +736,41 @@ fn draw_shell(f: &mut Frame, area: Rect, app: &App) {
             bar.width.saturating_sub(mw + 2),
             &[("enter", again, BRASS), ("x", "close", BRASS)],
         );
+    }
+}
+
+/// Copy the shell's screen into the pane. The terminal's default colours
+/// become the pane's.
+fn shell_cells(buf: &mut Buffer, area: Rect, screen: &vt100::Screen) {
+    let colour = |c: vt100::Color, default: Color| match c {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    };
+    for row in 0..area.height {
+        for col in 0..area.width {
+            let out = &mut buf[(area.x + col, area.y + row)];
+            let Some(cell) = screen.cell(row, col) else {
+                out.set_style(Style::reset().fg(IVORY).bg(PANEL));
+                continue;
+            };
+            if cell.has_contents() {
+                out.set_symbol(cell.contents());
+            }
+            let mut style = Style::reset().fg(colour(cell.fgcolor(), IVORY)).bg(colour(cell.bgcolor(), PANEL));
+            for (on, modifier) in [
+                (cell.bold(), Modifier::BOLD),
+                (cell.italic(), Modifier::ITALIC),
+                (cell.underline(), Modifier::UNDERLINED),
+                (cell.inverse(), Modifier::REVERSED),
+                (cell.dim(), Modifier::DIM),
+            ] {
+                if on {
+                    style = style.add_modifier(modifier);
+                }
+            }
+            out.set_style(style);
+        }
     }
 }
 

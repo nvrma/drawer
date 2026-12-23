@@ -85,7 +85,9 @@ fn side_ssh(control_path: &Path) -> tokio::process::Command {
     if crate::session::SHARED {
         cmd.arg("-o").arg("ControlMaster=no").arg("-o").arg(format!("ControlPath={}", control_path.display()));
     }
-    cmd.args(["-o", "BatchMode=yes"]);
+    // A host with its own RemoteCommand (tmux, say) wants it in the shell, not
+    // here: ssh refuses to run it and a side job at once.
+    cmd.args(["-o", "BatchMode=yes", "-o", "RemoteCommand=none"]);
     quiet(&mut cmd);
     cmd
 }
@@ -104,6 +106,28 @@ fn needs_key(e: anyhow::Error) -> anyhow::Error {
     } else {
         e.context("on Windows the file browser opens its own connection, which needs an SSH key this machine accepts (K copies a command that adds yours)")
     }
+}
+
+/// How much a transfer keeps in flight, and how long one request may take.
+///
+/// The clock of a request starts when it's sent, not when its turn comes, so
+/// the two go together: everything in flight has to arrive within one timeout,
+/// or a slow connection fails every large file. Eight reads of up to 256 KB
+/// fill ssh's own 2 MB window, which is all it can use, and 2 minutes for that
+/// is 17 KB/s. A connection that closes fails at once, whatever this says.
+fn sftp_config() -> russh_sftp::client::Config {
+    russh_sftp::client::Config {
+        max_concurrent_reads: 8,
+        max_concurrent_writes: 64, // of 32 KB: the same 2 MB
+        request_timeout_secs: 120,
+        ..Default::default()
+    }
+}
+
+/// Whether an error means the file browser's connection itself is gone, so
+/// asking again on it can't work.
+pub fn hung_up(error: &str) -> bool {
+    ["session closed", "sender dropped", "channel closed"].iter().any(|e| error.contains(e))
 }
 
 /// Open an SFTP subsystem through the control socket. `BatchMode` guarantees
@@ -128,7 +152,7 @@ async fn connect_sftp(dest: &str, control_path: &Path) -> Result<(Arc<SftpSessio
         let _ = child.wait().await;
     });
     let stream = tokio::io::join(stdout, stdin);
-    let sftp = tokio::time::timeout(Duration::from_secs(15), SftpSession::new(stream))
+    let sftp = tokio::time::timeout(Duration::from_secs(15), SftpSession::new_with_config(stream, sftp_config()))
         .await
         .context("file browser timed out")?
         .context("server refused the SFTP subsystem")?;
@@ -495,8 +519,14 @@ pub async fn forward(dest: &str, control_path: &Path, fwd: &Forward, cancel: boo
 
 /// Remote script for adding a public key. It is a fixed string: the key
 /// arrives on stdin, so nothing user-controlled is ever interpolated into
-/// shell code. Prints `added` or `present`.
+/// shell code. Prints `added` or `present`. The account's own shell runs what
+/// ssh sends, and fish or csh can't read this, so it's handed to `sh`.
 const INSTALL_KEY_SCRIPT: &str = r#"umask 077; d="$HOME/.ssh"; f="$d/authorized_keys"; mkdir -p "$d" && touch "$f" && IFS= read -r k && if grep -qxF -- "$k" "$f"; then echo present; else if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi; printf '%s\n' "$k" >> "$f" && echo added; fi"#;
+
+/// A script as one command for `sh`, whatever shell reads the line.
+fn for_sh(script: &str) -> String {
+    format!("sh -c {}", shell_quote(script))
+}
 
 /// A command that adds `pubkey` to authorized_keys, to paste into a shell on
 /// the machine (Windows, where drawer can't add it over the session). The key
@@ -506,9 +536,9 @@ pub fn install_key_command(pubkey: &str) -> Option<String> {
         return None;
     }
     let quoted = pubkey.trim().replace('\'', "'\\''");
-    Some(format!(
+    Some(for_sh(&format!(
         "umask 077; mkdir -p ~/.ssh && grep -qxF '{quoted}' ~/.ssh/authorized_keys 2>/dev/null || echo '{quoted}' >> ~/.ssh/authorized_keys"
-    ))
+    )))
 }
 
 /// A public key line safe to send: one line, known type, printable.
@@ -525,7 +555,7 @@ pub async fn install_key(dest: &str, control_path: &Path, pubkey: &str) -> Resul
         anyhow::bail!("that doesn't look like an SSH public key");
     }
     let mut child = side_ssh(control_path)
-        .args(["-T", "--", dest, INSTALL_KEY_SCRIPT])
+        .args(["-T", "--", dest, &for_sh(INSTALL_KEY_SCRIPT)])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -557,8 +587,10 @@ mod tests {
     fn the_key_command_quotes_the_key() {
         assert_eq!(install_key_command("not a key"), None);
         let cmd = install_key_command("ssh-ed25519 AAAAC3 nv's laptop").unwrap();
-        assert!(cmd.contains("'ssh-ed25519 AAAAC3 nv'\\''s laptop'"), "{cmd}");
-        assert!(cmd.starts_with("umask 077; mkdir -p ~/.ssh"));
+        assert!(cmd.starts_with("sh -c 'umask 077; mkdir -p ~/.ssh"), "{cmd}");
+        // Quoted once for the key, and once more for the line it's in.
+        let inner = "ssh-ed25519 AAAAC3 nv'\\''s laptop".replace('\'', r"'\''");
+        assert!(cmd.contains(&inner), "{cmd}");
     }
 
     #[test]

@@ -18,14 +18,17 @@ pub fn sanitize(remote_name: &str) -> String {
         s = "download".to_string();
     }
     // Keep well under NAME_MAX (255 bytes) to leave room for " (n)".
-    if s.len() > 200 {
-        let mut cut = 200;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-    }
+    s.truncate(up_to_200(&s).len());
     s
+}
+
+/// The start of `s`, 200 bytes at most.
+fn up_to_200(s: &str) -> &str {
+    let mut cut = s.len().min(200);
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
 }
 
 /// `name` for n = 0, otherwise `stem (n).ext`.
@@ -50,10 +53,11 @@ pub fn preview_target(dir: &Path, name: &str) -> PathBuf {
     dir.join(name)
 }
 
-/// Hidden in-progress file, created exclusively (never follows a symlink,
-/// never clobbers).
-pub fn part_path(dir: &Path, name: &str, id: u64) -> PathBuf {
-    dir.join(format!(".{name}.{id}.drawer-part"))
+/// The hidden file a copy is written to until it's whole. No two are the same:
+/// not from another drawer window, nor one left behind by a crash.
+pub fn part_name(name: &str, id: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    format!(".{}.{now:x}-{id}.drawer-part", up_to_200(name))
 }
 
 /// Move a finished part file to its final name without ever overwriting an
@@ -131,11 +135,20 @@ mod tests {
     }
 
     #[test]
+    fn part_names_are_short_and_never_repeat() {
+        let a = part_name("a.txt", 1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert_ne!(a, part_name("a.txt", 1));
+        assert!(a.starts_with(".a.txt.") && a.ends_with(".drawer-part"));
+        assert!(part_name(&"é".repeat(127), 1).len() <= 255);
+    }
+
+    #[test]
     fn finalize_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         std::fs::write(d.join("f.txt"), "old").unwrap();
-        let part = part_path(d, "f.txt", 1);
+        let part = d.join(part_name("f.txt", 1));
         std::fs::write(&part, "new").unwrap();
         let out = finalize(&part, d, "f.txt").unwrap();
         assert_eq!(out, d.join("f (1).txt"));
@@ -152,7 +165,7 @@ mod tests {
         let victim = d.join("victim");
         std::fs::write(&victim, "keep").unwrap();
         std::os::unix::fs::symlink(&victim, d.join("x")).unwrap();
-        let part = part_path(d, "x", 2);
+        let part = d.join(part_name("x", 2));
         std::fs::write(&part, "payload").unwrap();
         let out = finalize(&part, d, "x").unwrap();
         assert_eq!(out, d.join("x (1)"));
